@@ -62,6 +62,13 @@ Invoke-RestMethod -Method Post "$base/v1/releases/rollback" -Headers $operator -
 
 `GET /v1/strategy` 返回版本、代数和审计记录。操作员可携带 `{"expected_generation":1}` 调用 `POST /v1/strategy/rollback`，恢复上个版本并冻结自动晋升。使用最新代数调用 `POST /v1/strategy/resume` 解除冻结。在线替换的对象是受限的发现策略，控制面可执行文件仍采用独立的源码实验、签字和部署流程。
 
+可在专用测试数据库中复现完整策略晋升。测试自动创建并清理隔离 schema，验证策略确实改变下一次运行的候选、旧运行保持固定版本、回滚恢复初始版本，以及同一批评测证据无法再次触发晋升。
+
+```powershell
+$env:EVOLVER_TEST_DATABASE_URL = 'postgres://evolver:password@127.0.0.1:5432/evolver_test'
+go test -count=1 -run 'TestPersistentDAG/online_discovery_strategy' -v .
+```
+
 ## 生成 C11 格式候选
 
 需要 Git 和 `clang-format`。在可信的本地 Light Agent 仓库上运行以下命令，会以当前提交为基线，在临时 Git worktree 生成补丁和检查结果。
