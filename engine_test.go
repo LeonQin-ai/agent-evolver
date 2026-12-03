@@ -283,11 +283,29 @@ func TestPersistentDAG(t *testing.T) {
 		if staleReport := call(http.MethodGet, stale, "", "", 200); !strings.Contains(staleReport.Body.String(), `"stale_baseline"`) {
 			t.Fatalf("stale runs must stay pinned without reactivating: %s", staleReport.Body)
 		}
+		proposals := func(path string) string {
+			t.Helper()
+			var run struct {
+				Tasks map[string]struct{ Result json.RawMessage } `json:"tasks"`
+			}
+			if err := json.Unmarshal(call(http.MethodGet, path, "", "", 200).Body.Bytes(), &run); err != nil {
+				t.Fatal(err)
+			}
+			return string(run.Tasks["propose"].Result)
+		}
+		if got := proposals(promote); !strings.Contains(got, `"unrecoverable"`) {
+			t.Fatalf("promotion changed the already-pinned baseline run: %s", got)
+		}
 		fresh := call(http.MethodPost, "/v1/runs", "strategy-next", "", 202).Header().Get("Location")
 		if report := call(http.MethodGet, fresh, "", "", 200); !strings.Contains(report.Body.String(), fmt.Sprintf(`"strategy_revision":%d`, revision)) {
 			t.Fatalf("new runs did not pin revision %d: %s", revision, report.Body)
 		}
-		call(http.MethodPost, fresh+"/cancel", "", "", 200)
+		for range len(workflow) {
+			advance()
+		}
+		if got := proposals(fresh); strings.Contains(got, `"unrecoverable"`) || !strings.Contains(got, `"recoverable"`) {
+			t.Fatalf("new revision did not change the actual discovery proposals: %s", got)
+		}
 		call(http.MethodPost, "/v1/strategy/rollback", "", `{"expected_generation":0}`, 409)
 		call(http.MethodPost, "/v1/strategy/rollback", "", `{"expected_generation":1}`, 200)
 		if state := current(); state.Revision != 0 || state.Threshold != 2 || !state.Frozen {
