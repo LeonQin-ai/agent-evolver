@@ -217,7 +217,8 @@ fn run_vm(config_path: &Path, input: &Path) -> io::Result<GuestResult> {
     // Open the real backing file before the VMM starts. Never follow any
     // replacement path written in the jail by a compromised VMM.
     let mut result_file = File::open(result_path)?;
-    let stderr = create_file(&base.path().join("jailer.log"), 0o600)?;
+    let stderr_path = base.path().join("jailer.log");
+    let stderr = create_file(&stderr_path, 0o600)?;
     let mut child = Command::new(jailer)
         .env_clear()
         .arg("--id").arg(id)
@@ -257,7 +258,14 @@ fn run_vm(config_path: &Path, input: &Path) -> io::Result<GuestResult> {
         });
     };
     if !exit_status.success() {
-        return Err(io::Error::other(format!("Firecracker exited with {exit_status}")));
+        let mut details = Vec::new();
+        if let Ok(log) = File::open(stderr_path) {
+            let _ = log.take(1536).read_to_end(&mut details);
+        }
+        return Err(io::Error::other(format!(
+            "Firecracker exited with {exit_status}: {}",
+            String::from_utf8_lossy(&details).trim()
+        )));
     }
     let mut data = vec![0; RESULT_SIZE];
     result_file.read_exact(&mut data)?;

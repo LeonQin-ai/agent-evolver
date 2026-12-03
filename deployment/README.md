@@ -90,6 +90,8 @@
 
 `go run ./deployment/cmd/evolver-traffic` 启动内置的流量驱动和反向代理。将平台桥接的 `EVOLVER_PROVIDER_DRIVER_URL` 指向流量驱动的控制监听地址，再将业务客户端接到代理的流量监听地址。稳定和候选实例由操作员预先启动，每个实例使用单独、可信且不可变的上游地址。
 
+可使用 `evolver-origin` 校验并启动两个版本的原生可执行文件，对外提供已测量的就绪状态，再将它们注册到流量驱动。同一主机上的多个 Agent Evolver 控制面可分别设置 `EVOLVER_LISTEN`，使用不同的环回端口。 [运行实例适配器](cmd/evolver-origin/README.md)
+
 | 环境变量 | 用途 |
 | --- | --- |
 | `EVOLVER_TRAFFIC_DATABASE_URL` | 保存实际路由状态和幂等回执的 PostgreSQL 数据库 |

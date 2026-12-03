@@ -1,0 +1,364 @@
+#!/usr/bin/python3 -I
+"""Authenticated HTTPS submission gateway for a fixed local Evolver sandbox."""
+
+import argparse
+import hmac
+import http.client
+import ipaddress
+import json
+import os
+import re
+import socket
+import ssl
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+from dataclasses import dataclass, field
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+ROUTE = "/v1/sandbox/run"
+ARCHIVE_LIMIT = 64 << 20
+REPORT_LIMIT = 512 << 10
+HEADER_LIMIT = 16 << 10
+TOKEN_FORMAT = re.compile(rb"[A-Za-z0-9_-]{32,256}")
+
+
+@dataclass(frozen=True)
+class Settings:
+    host: str
+    port: int
+    proxy: Path
+    proxy_config: Path
+    spool: Path
+    token: bytes = field(repr=False)
+    max_concurrent: int = 1
+    upload_timeout: int = 60
+    run_timeout: int = 180
+
+
+def bounded_file(path, limit):
+    with path.open("rb") as source:
+        data = source.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("gateway settings or credential file exceeds its size limit")
+    return data
+
+
+def load_config(path):
+    data = json.loads(bounded_file(path, 16 << 10))
+    required = {"host", "port", "proxy", "proxy_config", "spool", "token_file"}
+    optional = {"certificate", "private_key", "max_concurrent", "upload_timeout", "run_timeout"}
+    if not isinstance(data, dict) or not required <= data.keys() or data.keys() - required - optional:
+        raise ValueError("gateway configuration fields are missing or unknown")
+
+    def number(name, default, low, high):
+        value = data.get(name, default)
+        if type(value) is not int or not low <= value <= high:
+            raise ValueError(f"gateway {name} out of range")
+        return value
+
+    def absolute_path(name):
+        value = data.get(name)
+        if not isinstance(value, str) or not Path(value).is_absolute():
+            raise ValueError(f"gateway {name} must be an absolute path")
+        return Path(value).resolve(strict=True)
+
+    if not isinstance(data["host"], str):
+        raise ValueError("gateway host must be an IP address")
+    host = ipaddress.ip_address(data["host"])
+    spool = absolute_path("spool")
+    token_file = absolute_path("token_file")
+    spool_info = spool.stat()
+    token_info = token_file.stat()
+    if not stat.S_ISDIR(spool_info.st_mode) or not stat.S_ISREG(token_info.st_mode):
+        raise ValueError("a private spool directory and regular token file are required")
+    if os.name == "posix" and (
+        spool_info.st_uid != os.geteuid()
+        or spool_info.st_mode & 0o077
+        or token_info.st_mode & 0o077
+    ):
+        raise ValueError("spool must belong to the gateway user and spool/token must be private")
+    token = bounded_file(token_file, 258).rstrip(b"\r\n")
+    if not TOKEN_FORMAT.fullmatch(token):
+        raise ValueError("gateway token must be 32 to 256 base64url characters")
+    proxy = absolute_path("proxy")
+    proxy_config = absolute_path("proxy_config")
+    if not proxy.is_file() or not proxy_config.is_file() or not os.access(proxy, os.X_OK):
+        raise ValueError("gateway proxy must be executable and client config must be a regular file")
+
+    tls = None
+    if "certificate" in data or "private_key" in data:
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.minimum_version = ssl.TLSVersion.TLSv1_2
+        tls.load_cert_chain(absolute_path("certificate"), absolute_path("private_key"))
+    elif not host.is_loopback:
+        raise ValueError("TLS certificate and key are required outside IP loopback")
+    settings = Settings(
+        host=str(host), port=number("port", None, 1, 65535),
+        proxy=proxy, proxy_config=proxy_config, spool=spool, token=token,
+        max_concurrent=number("max_concurrent", 1, 1, 16),
+        upload_timeout=number("upload_timeout", 60, 1, 300),
+        run_timeout=number("run_timeout", 180, 1, 970),
+    )
+    return settings, tls
+
+
+def invalid_json_constant(value):
+    raise ValueError(f"unsupported JSON constant: {value}")
+
+
+def run_local(settings, archive):
+    command = [settings.proxy, "run", "--config", settings.proxy_config, "--input", archive]
+    with subprocess.Popen(
+        command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        env={"PATH": "/usr/bin:/bin"},
+    ) as child:
+        captures = []
+
+        def capture():
+            with child.stdout as output:
+                try:
+                    captures.append(output.read(REPORT_LIMIT + 1))
+                except OSError:
+                    pass
+
+        reader = threading.Thread(target=capture, daemon=True)
+        reader.start()
+        try:
+            child.wait(timeout=settings.run_timeout)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+            raise
+        reader.join(timeout=2)
+        if reader.is_alive() or not captures or not 0 < len(captures[0]) <= REPORT_LIMIT:
+            raise ValueError("local sandbox report is missing or oversized")
+    raw = captures[0]
+    report = json.loads(raw.decode("utf-8"), parse_constant=invalid_json_constant)
+    if not isinstance(report, dict):
+        raise ValueError("local sandbox report must be a JSON object")
+    status = report.get("status")
+    if not (
+        child.returncode == 0 and status in ("passed", "failed", "timeout")
+        or child.returncode == 1 and status == "error"
+    ):
+        raise ValueError("local sandbox report status does not match adapter exit")
+    return raw
+
+
+class GatewayHandler(BaseHTTPRequestHandler):
+    server_version = "evolver-sandbox-gateway"
+    sys_version = ""
+
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(self.server.settings.upload_timeout)
+        self.upload_timer = threading.Timer(self.server.settings.upload_timeout, self.end_upload)
+        self.upload_timer.daemon = True
+        self.upload_timer.start()
+
+    def finish(self):
+        self.upload_timer.cancel()
+        super().finish()
+
+    def end_upload(self):
+        try:
+            self.connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def log_message(self, _format, *_args):
+        pass
+
+    def parse_request(self):
+        original = self.rfile
+        remaining = HEADER_LIMIT
+
+        class HeaderReader:
+            def readline(self, size):
+                nonlocal remaining
+                line = original.readline(min(size, remaining + 1))
+                remaining -= len(line)
+                if remaining < 0:
+                    raise http.client.LineTooLong("headers exceed 16 KiB")
+                return line
+
+        self.rfile = HeaderReader()
+        try:
+            return super().parse_request()
+        finally:
+            self.rfile = original
+
+    def send_json(self, status, body, headers=()):
+        self.close_connection = True
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        for key, value in headers:
+            self.send_header(key, value)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def fail(self, status, reason, headers=()):
+        body = json.dumps({"error": reason}, separators=(",", ":")).encode("utf-8")
+        self.send_json(status, body, headers)
+
+    def matches_route(self):
+        parts = self.requestline.split()
+        return len(parts) > 1 and parts[1] == ROUTE
+
+    def send_error(self, code, _message=None, _explain=None):
+        if code == HTTPStatus.NOT_IMPLEMENTED:
+            if self.matches_route():
+                self.fail(405, "POST required", [("Allow", "POST")])
+            else:
+                self.fail(404, "unknown sandbox route")
+        else:
+            self.fail(code, "invalid HTTP request")
+
+    def do_GET(self):
+        self.send_error(HTTPStatus.NOT_IMPLEMENTED)
+
+    do_HEAD = do_GET
+
+    def do_POST(self):
+        if not self.matches_route():
+            self.fail(404, "unknown sandbox route")
+            return
+        auth = self.headers.get_all("Authorization", [])
+        if len(auth) != 1 or not hmac.compare_digest(auth[0].encode("latin-1"), self.server.bearer):
+            self.fail(401, "sandbox bearer credential required", [("WWW-Authenticate", "Bearer")])
+            return
+        if self.headers.get("Expect") is not None:
+            self.fail(417, "Expect is not supported")
+            return
+        if self.headers.get("Transfer-Encoding") is not None:
+            self.fail(400, "Transfer-Encoding is not supported")
+            return
+        encodings = self.headers.get_all("Content-Encoding", [])
+        types = self.headers.get_all("Content-Type", [])
+        if len(types) != 1 or types[0].lower() != "application/x-tar" or encodings:
+            self.fail(415, "uncompressed application/x-tar required")
+            return
+        lengths = self.headers.get_all("Content-Length", [])
+        if not lengths:
+            self.fail(411, "Content-Length required")
+            return
+        if len(lengths) != 1 or not re.fullmatch(r"[0-9]+", lengths[0], re.ASCII):
+            self.fail(400, "invalid Content-Length")
+            return
+        digits = lengths[0].lstrip("0") or "0"
+        if len(digits) > 8 or (size := int(digits)) > ARCHIVE_LIMIT:
+            self.fail(413, "candidate archive exceeds 64 MiB")
+            return
+        if size == 0:
+            self.fail(400, "candidate archive is empty")
+            return
+        if not self.server.workers.acquire(blocking=False):
+            self.fail(429, "sandbox execution slots busy", [("Retry-After", "1")])
+            return
+
+        archive = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=self.server.settings.spool, prefix="candidate-",
+                                             suffix=".tar", delete=False) as output:
+                archive = Path(output.name)
+                while size:
+                    data = self.rfile.read(min(64 << 10, size))
+                    if not data:
+                        self.fail(400, "candidate archive upload incomplete")
+                        return
+                    output.write(data)
+                    size -= len(data)
+            self.upload_timer.cancel()
+            self.connection.settimeout(5)
+            try:
+                raw = run_local(self.server.settings, archive)
+            except subprocess.TimeoutExpired:
+                self.fail(504, "local sandbox response timed out")
+                return
+            except (OSError, ValueError):
+                self.fail(502, "local sandbox adapter failed")
+                return
+        except TimeoutError:
+            self.fail(408, "candidate upload timed out")
+            return
+        except (BrokenPipeError, ConnectionResetError):
+            return
+        except OSError:
+            self.fail(503, "sandbox spool unavailable")
+            return
+        finally:
+            self.server.workers.release()
+            if archive is not None:
+                archive.unlink(missing_ok=True)
+        self.send_json(200, raw)
+
+
+class Gateway(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 32
+
+    def __init__(self, settings, tls=None):
+        self.settings = settings
+        self.bearer = b"Bearer " + settings.token
+        self.workers = threading.BoundedSemaphore(settings.max_concurrent)
+        self.connections = threading.BoundedSemaphore(settings.max_concurrent + 4)
+        if ipaddress.ip_address(settings.host).version == 6:
+            self.address_family = socket.AF_INET6
+        super().__init__((settings.host, settings.port), GatewayHandler)
+        if tls is not None:
+            try:
+                self.socket = tls.wrap_socket(self.socket, server_side=True, do_handshake_on_connect=False)
+            except Exception:
+                self.server_close()
+                raise
+
+    def process_request(self, request, client_address):
+        if not self.connections.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self.connections.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.connections.release()
+
+    def handle_error(self, _request, _client_address):
+        # Avoid recording request data or tracebacks from remote connections.
+        pass
+
+
+def main():
+    cli = argparse.ArgumentParser()
+    cli.add_argument("--config", required=True, type=Path)
+    args = cli.parse_args()
+    if os.name == "posix" and os.geteuid() == 0:
+        cli.error("the sandbox gateway must run as the unprivileged spool owner")
+    try:
+        settings, tls = load_config(args.config)
+        with Gateway(settings, tls) as server:
+            server.serve_forever()
+    except KeyboardInterrupt:
+        return 0
+    except (OSError, ValueError) as error:
+        print(str(error), file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -46,6 +46,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:COA_EVOLVER_TEST_BINARY = (Resolve-Path light-agent-native/backend/build/light-agent.exe).Path
           python -B light-agent-native/backend/tests/test_evolver_lessons_e2e.py -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go build -mod=readonly -o "$env:RUNNER_TEMP/evolver-origin.exe" ./deployment/cmd/evolver-origin
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B examples/origin_demo.py --origin "$env:RUNNER_TEMP/evolver-origin.exe" --light-agent "$env:COA_EVOLVER_TEST_BINARY"
       - name: Build and verify native Light Agent on Linux and macOS
         if: runner.os != 'Windows'
         shell: bash
@@ -55,6 +59,8 @@ jobs:
           export COA_EVOLVER_TEST_BINARY="$PWD/light-agent-native/backend/build/light-agent"
           test -x "$COA_EVOLVER_TEST_BINARY"
           python -B light-agent-native/backend/tests/test_evolver_lessons_e2e.py -v
+          go build -mod=readonly -o "$RUNNER_TEMP/evolver-origin" ./deployment/cmd/evolver-origin
+          python -B examples/origin_demo.py --origin "$RUNNER_TEMP/evolver-origin" --light-agent "$COA_EVOLVER_TEST_BINARY"
 
   postgres-and-sandbox:
     if: github.event_name != 'workflow_dispatch'

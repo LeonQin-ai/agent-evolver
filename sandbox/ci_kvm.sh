@@ -13,7 +13,7 @@ sudo install -d -m 0700 -o "$(id -u)" -g "$(id -g)" "$base/inbox"
 
 version=v1.14.0
 asset="firecracker-$version-x86_64.tgz"
-curl -fsSL --retry 4 --max-time 90 +    "https://github.com/firecracker-microvm/firecracker/releases/download/$version/$asset" +    -o "$download/$asset"
+curl -fsSL --retry 4 --max-time 90 -o "$download/$asset" "https://github.com/firecracker-microvm/firecracker/releases/download/$version/$asset"
 printf '%s  %s\n' b0c60364661f396b92e350cb9d03e2e0c2140c4c24b1e48830eb7f79eb73e153 "$download/$asset" | sha256sum -c -
 tar -xzf "$download/$asset" -C "$download"
 sudo install -m 0755 "$download/release-$version-x86_64/firecracker-$version-x86_64" "$base/firecracker"

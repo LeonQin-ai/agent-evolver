@@ -79,4 +79,24 @@ python3 smoke_kvm.py --sandbox /usr/local/libexec/evolver-sandbox-proxy \
 
 Windows、macOS 和 Linux 控制面使用同一试验配置。需要远程执行时，在 `trial.json` 中设置 `"sandbox_url":"https://sandbox.example.org"`，并省略 `sandbox_binary`、`sandbox_config`、`sandbox_input_dir`。在控制面设置 `EVOLVER_SANDBOX_TOKEN`，与执行节点的网关凭据一致。控制面向固定的 `/v1/sandbox/run` 上传归档，由 Linux 节点运行绑定的可信套件并返回测量。
 
+在 Linux 执行节点将 `evolver-sandbox-gateway` 安装到 `/usr/local/libexec/evolver-sandbox-gateway`，并安装 `systemd/evolver-sandbox-gateway.service`。使用专用的非 root `evolver-gateway` 账号，使其 UID 与本地代理的 `--uid` 和 Rust 配置的 `input_uid` 一致。候选 spool 应属于该账号且权限为 `0700`。启用服务前，给该账号配置只读可访问的 TLS 证书和私钥，并安全写入包含 32 至 256 个 Base64URL 字符的独立令牌文件。令牌文件仅允许所有者读取。
+
+```json
+{
+  "host": "0.0.0.0",
+  "port": 8443,
+  "certificate": "/etc/evolver/tls/fullchain.pem",
+  "private_key": "/etc/evolver/tls/private-key.pem",
+  "token_file": "/etc/evolver/gateway.token",
+  "proxy": "/usr/local/libexec/evolver-sandbox-proxy",
+  "proxy_config": "/etc/evolver/sandbox-client.json",
+  "spool": "/srv/evolver/inbox",
+  "max_concurrent": 1,
+  "upload_timeout": 60,
+  "run_timeout": 180
+}
+```
+
+网关使用 TLS 1.2 或更新协议。省略证书和私钥时，仅允许绑定到回环 IP 供本地测试。网关对 `POST /v1/sandbox/run` 校验 Bearer 令牌，只接收声明了 `Content-Length` 的原始 `application/x-tar`，归档上限 64 MiB。网关为每个请求创建独立临时文件，通过固定本地代理提交，处理完成后删除临时归档。有效的本地执行结果以 HTTP 200 原样返回。执行槽用尽返回 HTTP 429，其他传输或代理错误返回相应 HTTP 错误码。远程客户端应将 `sandbox_url` 设为证书覆盖的 HTTPS 主机名和实际端口。
+
 GitHub Actions 的 Verify 工作流在三种系统上构建和测试控制面及 Light Agent 接入。在可访问 KVM 的临时 Linux x86_64 主机上，`bash sandbox/ci_kvm.sh` 会准备测试镜像、启动真正的 Firecracker 并验证隔离。该测试也可通过手动触发 Verify 工作流运行。

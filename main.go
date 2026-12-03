@@ -10,6 +10,7 @@ import (
 	"io"
 	"log"
 	"mime"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -38,6 +39,18 @@ func main() {
 	}
 }
 
+func controlListen(configured string) (string, error) {
+	if configured == "" {
+		return "127.0.0.1:8085", nil
+	}
+	host, port, err := net.SplitHostPort(configured)
+	number, portErr := strconv.Atoi(port)
+	if err != nil || portErr != nil || number < 1 || number > 65535 || !net.ParseIP(host).IsLoopback() {
+		return "", errors.New("EVOLVER_LISTEN must be a loopback IP address with a valid port")
+	}
+	return net.JoinHostPort(host, strconv.Itoa(number)), nil
+}
+
 func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -57,6 +70,10 @@ func run() error {
 	dsn := os.Getenv("DATABASE_URL")
 	if dsn == "" {
 		return errors.New("DATABASE_URL is required")
+	}
+	listen, err := controlListen(os.Getenv("EVOLVER_LISTEN"))
+	if err != nil {
+		return err
 	}
 	zone := os.Getenv("EVOLUTION_TZ")
 	if zone == "" {
@@ -201,7 +218,7 @@ func run() error {
 		e.work(ctx, location, at)
 	}()
 	server := &http.Server{
-		Addr: "127.0.0.1:8085", Handler: e.routes(key, operatorToken, extensions...),
+		Addr: listen, Handler: e.routes(key, operatorToken, extensions...),
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 15 * time.Second,
 	}
 	served := make(chan error, 1)

@@ -8,8 +8,10 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"strings"
+	"regexp"
 )
+
+var sandboxTokenPattern = regexp.MustCompile("^[A-Za-z0-9_-]{32,256}$")
 
 func sandboxEndpoint(base string) (*url.URL, error) {
 	endpoint, err := approvedURL(base, true)
@@ -24,8 +26,8 @@ func remoteSandbox(ctx context.Context, base, token, archive string) ([]byte, er
 	if err != nil {
 		return nil, err
 	}
-	if len(token) < 32 || len(token) > 256 || strings.IndexFunc(token, func(r rune) bool { return r < 33 || r > 126 }) >= 0 {
-		return nil, errors.New("EVOLVER_SANDBOX_TOKEN must have 32 to 256 visible ASCII bytes")
+	if !sandboxTokenPattern.MatchString(token) {
+		return nil, errors.New("EVOLVER_SANDBOX_TOKEN must have 32 to 256 Base64URL characters")
 	}
 	file, err := os.Open(archive)
 	if err != nil {

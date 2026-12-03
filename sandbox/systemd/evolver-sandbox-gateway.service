@@ -1,0 +1,24 @@
+[Unit]
+Description=Agent Evolver authenticated remote sandbox gateway
+After=network-online.target evolver-sandbox.socket
+Wants=network-online.target
+Requires=evolver-sandbox.socket
+
+[Service]
+Type=exec
+User=evolver-gateway
+Group=evolver-gateway
+SupplementaryGroups=evolver-submit
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/evolver-sandbox-gateway --config /etc/evolver/gateway.json
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/srv/evolver/inbox
+UMask=0077
+MemoryMax=320M
+TasksMax=128
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
