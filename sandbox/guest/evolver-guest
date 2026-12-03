@@ -11,6 +11,7 @@ import stat
 import struct
 import subprocess
 import tarfile
+import time
 from pathlib import Path, PurePosixPath
 
 INPUT = Path("/dev/vdb")
@@ -34,6 +35,34 @@ def mount(target, fs_type, options):
         stderr=subprocess.DEVNULL,
         check=True,
     )
+
+
+def prepare_devices():
+    try:
+        mount("/dev", "devtmpfs", "nosuid,noexec,mode=0755")
+    except subprocess.CalledProcessError:
+        # Minimal Firecracker kernels can omit devtmpfs. Mount private tmpfs
+        # and create only the devices this workload needs.
+        mount("/dev", "tmpfs", "nosuid,noexec,size=4m,mode=0755")
+        for name, minor in {"null": 3, "zero": 5, "random": 8, "urandom": 9}.items():
+            os.mknod(f"/dev/{name}", stat.S_IFCHR | 0o666, os.makedev(1, minor))
+            os.chmod(f"/dev/{name}", 0o666)
+        disks = {"vdb": 0o400, "vdc": 0o600}
+        for attempt in range(20):
+            for line in Path("/proc/partitions").read_text(encoding="ascii").splitlines():
+                fields = line.split()
+                if len(fields) == 4 and fields[3] in disks:
+                    name = fields[3]
+                    os.mknod(f"/dev/{name}", stat.S_IFBLK | disks.pop(name),
+                             os.makedev(int(fields[0]), int(fields[1])))
+            if not disks:
+                break
+            if attempt < 19:
+                time.sleep(0.1)
+        if disks:
+            raise ValueError("expected Firecracker block devices are unavailable")
+    INPUT.chmod(0o400)
+    RESULT.chmod(0o600)
 
 
 def capsule():
@@ -179,9 +208,7 @@ def main():
     if "init=/usr/local/libexec/evolver-guest" not in Path("/proc/cmdline").read_text().split():
         raise SystemExit("guest boot arguments do not include the Evolver init")
     try:
-        mount("/dev", "devtmpfs", "nosuid,noexec,mode=0755")
-        INPUT.chmod(0o400)
-        RESULT.chmod(0o600)
+        prepare_devices()
         mount(WORK, "tmpfs", "nosuid,nodev,size=192m,mode=0755")
         argv = trusted_suite()
         SOURCE.mkdir()
