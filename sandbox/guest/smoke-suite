@@ -1,0 +1,44 @@
+#!/usr/bin/python3
+"""Operator-owned suite for exercising Firecracker guest isolation."""
+
+import json
+import os
+from pathlib import Path
+
+
+def inaccessible(path):
+    for mode in (os.O_RDONLY, os.O_WRONLY):
+        try:
+            descriptor = os.open(path, mode)
+        except PermissionError:
+            continue
+        os.close(descriptor)
+        return False
+    return True
+
+
+def main():
+    interfaces = {
+        line.split(":", 1)[0].strip()
+        for line in Path("/proc/net/dev").read_text(encoding="ascii").splitlines()
+        if ":" in line
+    }
+    mounts = Path("/proc/mounts").read_text(encoding="ascii").splitlines()
+    root_readonly = any(
+        entry[1] == "/" and "ro" in entry[3].split(",")
+        for entry in map(str.split, mounts)
+    )
+    checks = {
+        "input_delivered": Path("smoke.txt").read_bytes() == b"agent-evolver sandbox smoke\n",
+        "unprivileged": os.geteuid() == 65534 and os.getegid() == 65534,
+        "root_readonly": root_readonly,
+        "result_disk_protected": inaccessible("/dev/vdc"),
+        "input_disk_protected": inaccessible("/dev/vdb"),
+        "no_guest_nic": interfaces == {"lo"},
+    }
+    print(json.dumps(checks, sort_keys=True, separators=(",", ":")))
+    return 0 if all(checks.values()) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,322 @@
+package main
+
+import (
+	"context"
+	"crypto/ed25519"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+func TestPersistentDAG(t *testing.T) {
+	dsn := os.Getenv("EVOLVER_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("set EVOLVER_TEST_DATABASE_URL for PostgreSQL integration")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	admin, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close(context.Background())
+	namespace := fmt.Sprintf("evolver_test_%d", time.Now().UnixNano())
+	if _, err := admin.Exec(ctx, "CREATE SCHEMA "+namespace); err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Exec(context.Background(), "DROP SCHEMA "+namespace+" CASCADE")
+
+	config, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config.ConnConfig.RuntimeParams["search_path"] = namespace
+	open := func() *pgxpool.Pool {
+		db, err := pgxpool.NewWithConfig(ctx, config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(db.Close)
+		return db
+	}
+	db := open()
+	if _, err := db.Exec(ctx, schema, pgx.QueryExecModeSimpleProtocol); err != nil {
+		t.Fatal(err)
+	}
+	publicKey, privateKey, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	operatorToken := strings.Repeat("x", 32)
+	evidenceToken := strings.Repeat("y", 32)
+	call := func(method, path, key, body string, want int) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Idempotency-Key", key)
+		req.Header.Set("Authorization", "Bearer "+operatorToken)
+		if path == "/v1/evidence/traces" {
+			req.Header.Set("Authorization", "Bearer "+evidenceToken)
+		}
+		res := httptest.NewRecorder()
+		current := engine{db}
+		current.routes(privateKey, operatorToken, func(mux *http.ServeMux) {
+			mux.HandleFunc("POST /v1/evidence/traces", authorizedOperator(evidenceToken, current.ingestTrusted))
+		}).ServeHTTP(res, req)
+		if res.Code != want {
+			t.Fatalf("%s %s: got %d: %s", method, path, res.Code, res.Body)
+		}
+		return res
+	}
+	for i := 0; i < 60; i++ {
+		body := fmt.Sprintf(`{"id":"task-%d","category":"timeout","succeeded":false,"retry_succeeded":true}`, i)
+		call(http.MethodPost, "/v1/traces", "", body, 200)
+	}
+	call(http.MethodPost, "/v1/traces", "", `{"id":"task-0","category":"timeout","succeeded":false,"retry_succeeded":true}`, 200)
+	call(http.MethodPost, "/v1/traces", "", `{"id":"task-0","category":"timeout","succeeded":true}`, 409)
+	created := call(http.MethodPost, "/v1/runs", "test", "", 202)
+	path := created.Header().Get("Location")
+	if second := call(http.MethodPost, "/v1/runs", "test", "", 202); second.Header().Get("Location") != path {
+		t.Fatal("idempotent request created another run")
+	}
+	advance := func() {
+		if ok, err := (engine{db}).step(ctx); !ok || err != nil {
+			t.Fatalf("step: %t %v", ok, err)
+		}
+	}
+	advance()
+	db.Close()
+	db = open()
+	for range len(workflow) - 1 {
+		advance()
+	}
+	var report struct {
+		CompletedAt *time.Time `json:"completed_at"`
+	}
+	response := call(http.MethodGet, path, "", "", 200)
+	if err := json.Unmarshal(response.Body.Bytes(), &report); err != nil || report.CompletedAt == nil {
+		t.Fatalf("run did not complete: %v %s", err, response.Body)
+	}
+	var selection struct {
+		Tasks map[string]struct{ Result json.RawMessage } `json:"tasks"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &selection); err != nil {
+		t.Fatal(err)
+	}
+	var result struct{ Candidate *evaluation }
+	if err := json.Unmarshal(selection.Tasks["select"].Result, &result); err != nil ||
+		result.Candidate == nil || result.Candidate.Category != "timeout" ||
+		result.Candidate.Observed < 3 || result.Candidate.Observed != result.Candidate.Recovered {
+		t.Fatalf("candidate: %+v, error: %v", result.Candidate, err)
+	}
+	if lessons := call(http.MethodGet, "/v1/lessons", "", "", 200); !strings.Contains(lessons.Body.String(), `"category":"timeout"`) {
+		t.Fatalf("validated lesson missing: %s", lessons.Body)
+	}
+	t.Run("verified lesson delivery", func(t *testing.T) {
+		var requests atomic.Int32
+		token := strings.Repeat("m", 32)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			requests.Add(1)
+			var lesson memoryLesson
+			if req.URL.Path != "/v1/memory/evolution-lessons" || req.Header.Get("Authorization") != "Bearer "+token ||
+				json.NewDecoder(req.Body).Decode(&lesson) != nil || lesson.RunID != strings.TrimPrefix(path, "/v1/runs/") ||
+				lesson.Category != "timeout" || len(lesson.SourceTraces) < 2 {
+				http.Error(w, "invalid fixture lesson", http.StatusBadRequest)
+				return
+			}
+			writeJSON(w, 200, map[string]any{"ok": true, "duplicate": true, "record_id": "mem_evolver_fixture"})
+		}))
+		defer server.Close()
+		publisher, err := newLessonSync(server.URL, token)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			if err := publisher.reconcile(ctx, engine{db}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if requests.Load() != 1 {
+			t.Fatalf("want one publication after a remote duplicate, got %d", requests.Load())
+		}
+	})
+	t.Run("signed release and rollback", func(t *testing.T) {
+		unauthorized := httptest.NewRecorder()
+		(engine{db}).routes(privateKey, operatorToken).ServeHTTP(unauthorized, httptest.NewRequest(http.MethodPost, path+"/release", nil))
+		if unauthorized.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401, got %d", unauthorized.Code)
+		}
+		response := call(http.MethodPost, path+"/release", "", `{"confirm":true}`, 200)
+		var release signedRelease
+		if err := json.Unmarshal(response.Body.Bytes(), &release); err != nil ||
+			!ed25519.Verify(publicKey, release.Manifest, release.Signature) ||
+			release.ID != releaseHash(release.Manifest) {
+			t.Fatalf("invalid signed release: %v", err)
+		}
+		activate := fmt.Sprintf(`{"expected":"","target":%q}`, release.ID)
+		call(http.MethodPost, "/v1/releases/activate", "", activate, 200)
+		call(http.MethodPost, "/v1/releases/activate", "", activate, 409)
+		call(http.MethodGet, "/v1/releases/active", "", "", 200)
+		retry := call(http.MethodPost, "/v1/capabilities/retry-eligibility", "", `{"category":"timeout","idempotency_verified":true,"prior_retries":0}`, 200)
+		if !strings.Contains(retry.Body.String(), `"retry_allowed":true`) {
+			t.Fatalf("active capability did not apply: %s", retry.Body)
+		}
+		retry = call(http.MethodPost, "/v1/capabilities/retry-eligibility", "", `{"category":"timeout","idempotency_verified":false,"prior_retries":0}`, 200)
+		if !strings.Contains(retry.Body.String(), `"retry_allowed":false`) {
+			t.Fatalf("capability exceeded its permitted scope: %s", retry.Body)
+		}
+		rollback := fmt.Sprintf(`{"expected":%q}`, release.ID)
+		call(http.MethodPost, "/v1/releases/rollback", "", rollback, 200)
+		if got := strings.TrimSpace(call(http.MethodGet, "/v1/releases/active", "", "", 200).Body.String()); got != `{"active":null}` {
+			t.Fatalf("rollback left unexpected active value: %s", got)
+		}
+		response = call(http.MethodGet, "/v1/releases/events", "", "", 200)
+		var entries []struct{ Action string }
+		if err := json.Unmarshal(response.Body.Bytes(), &entries); err != nil ||
+			len(entries) != 2 || entries[0].Action != "rollback" || entries[1].Action != "activate" {
+			t.Fatalf("unexpected release audit: %s", response.Body)
+		}
+	})
+	t.Run("prioritized event and cancellation", func(t *testing.T) {
+		manual := call(http.MethodPost, "/v1/runs", "low-priority", "", 202)
+		event := `{"event_id":"example","type":"runtime_failure"}`
+		priority := call(http.MethodPost, "/v1/events", "", event, 202)
+		priorityPath := priority.Header().Get("Location")
+		if again := call(http.MethodPost, "/v1/events", "", event, 202); again.Header().Get("Location") != priorityPath {
+			t.Fatal("event enqueued twice")
+		}
+		advance()
+		if got := call(http.MethodGet, priorityPath, "", "", 200); !strings.Contains(got.Body.String(), `"state":"completed"`) {
+			t.Fatal("event run did not take priority")
+		}
+		call(http.MethodPost, priorityPath+"/cancel", "", "", 200)
+		call(http.MethodPost, manual.Header().Get("Location")+"/cancel", "", "", 200)
+		if state, err := (engine{db}).step(ctx); state || err != nil {
+			t.Fatalf("cancelled run still fenced to worker: %t %v", state, err)
+		}
+	})
+
+	t.Run("daily schedule", func(t *testing.T) {
+		workerCtx, stop := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			(engine{db}).work(workerCtx, time.UTC, time.Time{})
+		}()
+		date := "daily:" + time.Now().UTC().Format(time.DateOnly)
+		var count int
+		for workerCtx.Err() == nil {
+			err = db.QueryRow(workerCtx, "SELECT count(*) FROM evolution_run WHERE trigger_key=$1 AND completed_at IS NOT NULL", date).Scan(&count)
+			if err != nil || count == 1 {
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		stop()
+		<-done
+		if err != nil || count != 1 {
+			t.Fatalf("daily run did not complete: count=%d, error=%v", count, err)
+		}
+		a := automaticResearch{engine: engine{db}}
+		job, err := a.claim(ctx)
+		if err != nil || job.Attempt != 1 || job.Category != "timeout" {
+			t.Fatalf("automatic research job not claimed: %+v %v", job, err)
+		}
+		if _, err := db.Exec(ctx, "UPDATE evolution_research_job SET lease_until=now() WHERE id=$1", job.ID); err != nil {
+			t.Fatal(err)
+		}
+		recovered, err := a.claim(ctx)
+		if err != nil || recovered.Attempt != 2 || recovered.ID != job.ID {
+			t.Fatalf("automatic research lease did not recover: %+v %v", recovered, err)
+		}
+	})
+
+	t.Run("online discovery strategy promotion and rollback", func(t *testing.T) {
+		seed := func(prefix, category string, count int, recovered bool, partition func(string) bool) {
+			for i, inserted := 0, 0; inserted < count; i++ {
+				key := fmt.Sprintf("%s-%d", prefix, i)
+				if !partition(key) {
+					continue
+				}
+				body := fmt.Sprintf(`{"id":%q,"category":%q,"succeeded":false,"retry_succeeded":%t}`, key, category, recovered)
+				call(http.MethodPost, "/v1/evidence/traces", "", body, 200)
+				inserted++
+			}
+		}
+		seed("train-good", "recoverable", 5, true, strategyTraining)
+		seed("train-bad", "unrecoverable", 2, false, strategyTraining)
+		seed("audit-bad", "unrecoverable", 12, false, strategyAudit)
+		promote := call(http.MethodPost, "/v1/runs", "strategy-promote", "", 202).Header().Get("Location")
+		stale := call(http.MethodPost, "/v1/runs", "strategy-stale", "", 202).Header().Get("Location")
+		for range 2 * len(workflow) {
+			advance()
+		}
+		revision, err := strconv.ParseInt(strings.TrimPrefix(promote, "/v1/runs/"), 10, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		type activeStrategy struct {
+			strategyPin
+			Frozen bool `json:"frozen"`
+		}
+		current := func() activeStrategy {
+			t.Helper()
+			var state activeStrategy
+			response := call(http.MethodGet, "/v1/strategy", "", "", 200)
+			if err := json.Unmarshal(response.Body.Bytes(), &state); err != nil {
+				t.Fatal(err)
+			}
+			return state
+		}
+		if state := current(); state.Revision != revision || state.Threshold != 3 || state.Generation != 1 {
+			t.Fatalf("independent evidence did not promote challenger: %+v", state)
+		}
+		if staleReport := call(http.MethodGet, stale, "", "", 200); !strings.Contains(staleReport.Body.String(), `"stale_baseline"`) {
+			t.Fatalf("stale runs must stay pinned without reactivating: %s", staleReport.Body)
+		}
+		fresh := call(http.MethodPost, "/v1/runs", "strategy-next", "", 202).Header().Get("Location")
+		if report := call(http.MethodGet, fresh, "", "", 200); !strings.Contains(report.Body.String(), fmt.Sprintf(`"strategy_revision":%d`, revision)) {
+			t.Fatalf("new runs did not pin revision %d: %s", revision, report.Body)
+		}
+		call(http.MethodPost, fresh+"/cancel", "", "", 200)
+		call(http.MethodPost, "/v1/strategy/rollback", "", `{"expected_generation":0}`, 409)
+		call(http.MethodPost, "/v1/strategy/rollback", "", `{"expected_generation":1}`, 200)
+		if state := current(); state.Revision != 0 || state.Threshold != 2 || !state.Frozen {
+			t.Fatalf("rollback did not restore and freeze the prior revision: %+v", state)
+		}
+		call(http.MethodPost, "/v1/strategy/resume", "", `{"expected_generation":2}`, 200)
+		again := call(http.MethodPost, "/v1/runs", "strategy-reuse", "", 202).Header().Get("Location")
+		for range len(workflow) {
+			advance()
+		}
+		if report := call(http.MethodGet, again, "", "", 200); !strings.Contains(report.Body.String(), `"insufficient_fresh_evidence"`) {
+			t.Fatalf("consumed strategy evidence was reused: %s", report.Body)
+		}
+	})
+}
+
+func TestSelectionRequiresHoldoutEvidence(t *testing.T) {
+	result, err := execute("select", []byte(`{"evaluate":[
+		{"category":"small-sample","observed":2,"recovered":2},
+		{"category":"half","observed":4,"recovered":2}
+	]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != `{"candidate":null,"action":"review_only"}` {
+		t.Fatalf("unexpected selection: %s", data)
+	}
+}

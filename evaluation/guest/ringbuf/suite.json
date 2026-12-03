@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "cases": [
+    {"id": "fifo-capacity", "group": "historical_success", "critical": true},
+    {"id": "empty-pop-clears-output", "group": "historical_failure", "critical": false},
+    {"id": "reuse-after-wrap", "group": "novel", "critical": true},
+    {"id": "throughput", "group": "historical_success", "critical": true}
+  ],
+  "policy": {
+    "max_regression_bps": 0,
+    "max_p95_latency_increase_bps": 2000,
+    "max_mean_tokens_increase_bps": 0
+  }
+}

@@ -1,0 +1,403 @@
+package main
+
+import (
+	"context"
+	"crypto/ed25519"
+	_ "embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"mime"
+	"net/http"
+	"os"
+	"os/signal"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	_ "time/tzdata"
+
+	"agent-evolver/deployment"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+//go:embed schema.sql
+var schema string
+
+var identifier = regexp.MustCompile("^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}$")
+
+func main() {
+	if err := run(); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run() error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "format-patch":
+			return runCodeCommand(ctx, os.Args[2:], os.Stdout)
+		case "research-plan":
+			return runResearchCommand(ctx, os.Args[2:], os.Stdout)
+		case "experiment":
+			return runExperimentCommand(ctx, os.Args[2:], os.Stdout)
+		case "publish-experiment":
+			return runPublishCommand(ctx, os.Args[2:], os.Stdout)
+		}
+		return fmt.Errorf("unknown command %q", os.Args[1])
+	}
+	dsn := os.Getenv("DATABASE_URL")
+	if dsn == "" {
+		return errors.New("DATABASE_URL is required")
+	}
+	zone := os.Getenv("EVOLUTION_TZ")
+	if zone == "" {
+		zone = "Asia/Shanghai"
+	}
+	location, err := time.LoadLocation(zone)
+	if err != nil {
+		return err
+	}
+	daily := os.Getenv("EVOLUTION_DAILY_AT")
+	if daily == "" {
+		daily = "03:00"
+	}
+	at, err := time.Parse("15:04", daily)
+	if err != nil {
+		return err
+	}
+	source, err := newLightAgent(os.Getenv("LIGHT_AGENT_URL"), os.Getenv("LIGHT_AGENT_SOURCE"), os.Getenv("LIGHT_AGENT_TOKEN"))
+	if err != nil {
+		return err
+	}
+	lessonBase := os.Getenv("LIGHT_AGENT_LESSON_URL")
+	if lessonBase == "" {
+		lessonBase = os.Getenv("LIGHT_AGENT_URL")
+	}
+	lessonToken := os.Getenv("LIGHT_AGENT_LESSON_TOKEN")
+	if lessonToken != "" && lessonToken == os.Getenv("LIGHT_AGENT_TOKEN") {
+		return errors.New("LIGHT_AGENT_LESSON_TOKEN must be separate from LIGHT_AGENT_TOKEN")
+	}
+	memoryPublisher, err := newLessonSync(lessonBase, lessonToken)
+	if err != nil {
+		return err
+	}
+	key, err := releaseKey(os.Getenv("EVOLVER_RELEASE_SEED"))
+	if err != nil {
+		return err
+	}
+	operatorToken := os.Getenv("EVOLVER_RELEASE_TOKEN")
+	if (key != nil || operatorToken != "") && len(operatorToken) < 32 {
+		return errors.New("EVOLVER_RELEASE_TOKEN must contain at least 32 bytes when configured")
+	}
+	evidenceToken := os.Getenv("EVOLVER_EVIDENCE_TOKEN")
+	if evidenceToken != "" && (len(evidenceToken) < 32 || evidenceToken == operatorToken) {
+		return errors.New("EVOLVER_EVIDENCE_TOKEN must be a separate token of at least 32 bytes")
+	}
+	boot, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	db, err := pgxpool.New(boot, dsn)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	err = pgx.BeginFunc(boot, db, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(boot, "SELECT pg_advisory_xact_lock(769212068)"); err != nil {
+			return err
+		}
+		_, err := tx.Exec(boot, schema, pgx.QueryExecModeSimpleProtocol)
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("initialize database: %w", err)
+	}
+
+	e := engine{db}
+	var workers sync.WaitGroup
+	var extensions []func(*http.ServeMux)
+	if evidenceToken != "" {
+		extensions = append(extensions, func(mux *http.ServeMux) {
+			mux.HandleFunc("POST /v1/evidence/traces", authorizedOperator(evidenceToken, e.ingestTrusted))
+		})
+	}
+	sourceReleases, err := newSourceRegistry(false)
+	if err != nil {
+		return err
+	}
+	platformToken := os.Getenv("EVOLVER_PLATFORM_TOKEN")
+	if sourceReleases != nil {
+		extensions = append(extensions, func(mux *http.ServeMux) { sourceReleases.register(mux, operatorToken, platformToken) })
+	}
+	automatic, err := newAutomaticResearch(e, os.Getenv("EVOLVER_AUTOMATIC_RESEARCH"))
+	if err != nil {
+		return err
+	}
+	if automatic != nil && len(operatorToken) < 32 {
+		return errors.New("automatic research requires an operator token for its audit endpoint")
+	}
+	if platformURL := os.Getenv("EVOLVER_PLATFORM_URL"); platformURL != "" {
+		if key == nil {
+			return errors.New("platform deployment requires a release signing key")
+		}
+		registry := releaseRegistry{e, key}
+		verify := func(ctx context.Context, id string) error { _, err := registry.load(ctx, db, id); return err }
+		if sourceReleases != nil {
+			verify = sourceReleases.verify
+		}
+		controller, err := deployment.New(db, platformURL, platformToken, operatorToken, verify)
+		if err != nil {
+			return err
+		}
+		if err := controller.Init(boot); err != nil {
+			return err
+		}
+		extensions = append(extensions, controller.Register)
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			controller.Run(ctx)
+		}()
+	}
+	if automatic != nil {
+		extensions = append(extensions, func(mux *http.ServeMux) {
+			mux.HandleFunc("GET /v1/runs/{id}/research-job", authorizedOperator(operatorToken, automatic.readJob))
+		})
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			automatic.work(ctx)
+		}()
+	}
+	if source != nil {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			source.poll(ctx, e)
+		}()
+	}
+	if memoryPublisher != nil {
+		if operatorToken != "" {
+			extensions = append(extensions, func(mux *http.ServeMux) {
+				mux.HandleFunc("GET /v1/lessons/delivery", authorizedOperator(operatorToken, memoryPublisher.status(e)))
+			})
+		}
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			memoryPublisher.work(ctx, e)
+		}()
+	}
+	workers.Add(1)
+	go func() {
+		defer workers.Done()
+		e.work(ctx, location, at)
+	}()
+	server := &http.Server{
+		Addr: "127.0.0.1:8085", Handler: e.routes(key, operatorToken, extensions...),
+		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 15 * time.Second,
+	}
+	served := make(chan error, 1)
+	go func() { served <- server.ListenAndServe() }()
+	select {
+	case err := <-served:
+		stop()
+		workers.Wait()
+		return err
+	case <-ctx.Done():
+		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		err := server.Shutdown(shutdown)
+		if err != nil {
+			_ = server.Close()
+		}
+		workers.Wait()
+		return err
+	}
+}
+
+func (e engine) work(ctx context.Context, location *time.Location, at time.Time) {
+	ticks := time.NewTicker(time.Second)
+	defer ticks.Stop()
+	var lastDate string
+	for ctx.Err() == nil {
+		now := time.Now().In(location)
+		date := now.Format(time.DateOnly)
+		if date != lastDate && now.Hour()*60+now.Minute() >= at.Hour()*60+at.Minute() {
+			call, cancel := context.WithTimeout(ctx, 5*time.Second)
+			_, err := e.start(call, "daily:"+date)
+			cancel()
+			if err == nil {
+				lastDate = date
+			} else {
+				log.Printf("daily schedule: %v", err)
+			}
+		}
+		call, cancel := context.WithTimeout(ctx, 5*time.Second)
+		progressed, err := e.step(call)
+		cancel()
+		if err != nil && ctx.Err() == nil {
+			log.Printf("worker: %v", err)
+		}
+		if progressed && err == nil {
+			continue
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticks.C:
+		}
+	}
+}
+
+func (e engine) routes(key ed25519.PrivateKey, operatorToken string, extensions ...func(*http.ServeMux)) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
+		if err := e.db.Ping(r.Context()); err != nil {
+			dbError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	})
+	mux.HandleFunc("POST /v1/traces", e.ingest)
+	mux.HandleFunc("POST /v1/runs", e.create)
+	mux.HandleFunc("GET /v1/runs", e.runs)
+	mux.HandleFunc("GET /v1/runs/{id}", e.status)
+	mux.HandleFunc("GET /v1/lessons", e.lessons)
+	mux.HandleFunc("GET /v1/strategy", e.strategyStatus)
+	if operatorToken != "" {
+		mux.HandleFunc("POST /v1/events", authorizedOperator(operatorToken, e.event))
+		mux.HandleFunc("POST /v1/runs/{id}/cancel", authorizedOperator(operatorToken, e.cancel))
+		mux.HandleFunc("POST /v1/strategy/rollback", authorizedOperator(operatorToken, e.changeStrategy("rollback")))
+		mux.HandleFunc("POST /v1/strategy/resume", authorizedOperator(operatorToken, e.changeStrategy("resume")))
+	}
+	if key != nil {
+		(releaseRegistry{e, key}).register(mux, operatorToken)
+	}
+	for _, register := range extensions {
+		register(mux)
+	}
+	timed := http.TimeoutHandler(mux, 8*time.Second, "request timed out")
+	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method == http.MethodGet && strings.HasPrefix(req.URL.Path, "/v1/code-releases/") && strings.HasSuffix(req.URL.Path, "/artifact") {
+			mux.ServeHTTP(w, req)
+			return
+		}
+		timed.ServeHTTP(w, req)
+	})
+}
+
+func decode(w http.ResponseWriter, r *http.Request, target any) bool {
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/json" {
+		http.Error(w, "Content-Type must be application/json", http.StatusUnsupportedMediaType)
+		return false
+	}
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(target) != nil || decoder.Decode(new(any)) != io.EOF {
+		http.Error(w, "invalid JSON body", http.StatusBadRequest)
+		return false
+	}
+	return true
+}
+
+func writeJSON(w http.ResponseWriter, status int, data any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	if err := json.NewEncoder(w).Encode(data); err != nil {
+		log.Print(err)
+	}
+}
+
+func dbError(w http.ResponseWriter, err error) {
+	log.Print(err)
+	http.Error(w, "database operation failed", http.StatusServiceUnavailable)
+}
+
+func (e engine) ingest(w http.ResponseWriter, r *http.Request) {
+	e.recordTrace(w, r, false)
+}
+
+func (e engine) ingestTrusted(w http.ResponseWriter, r *http.Request) {
+	e.recordTrace(w, r, true)
+}
+
+func (e engine) recordTrace(w http.ResponseWriter, r *http.Request, trusted bool) {
+	var body struct {
+		ID             string `json:"id"`
+		Category       string `json:"category"`
+		Succeeded      *bool  `json:"succeeded"`
+		RetrySucceeded *bool  `json:"retry_succeeded"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	if !identifier.MatchString(body.ID) || !identifier.MatchString(body.Category) ||
+		body.Succeeded == nil || (*body.Succeeded && body.RetrySucceeded != nil) {
+		http.Error(w, "invalid trace", http.StatusBadRequest)
+		return
+	}
+	var id string
+	err := e.db.QueryRow(r.Context(), `INSERT INTO evolution_trace(id,category,succeeded,retry_succeeded,trusted_evidence)
+        VALUES ($1,$2,$3,$4,$5) ON CONFLICT (id) DO UPDATE
+		  SET trusted_evidence=evolution_trace.trusted_evidence OR EXCLUDED.trusted_evidence
+        WHERE evolution_trace.category=EXCLUDED.category AND evolution_trace.succeeded=EXCLUDED.succeeded
+          AND evolution_trace.retry_succeeded IS NOT DISTINCT FROM EXCLUDED.retry_succeeded RETURNING id`,
+		body.ID, body.Category, *body.Succeeded, body.RetrySucceeded, trusted).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		http.Error(w, "trace ID already has different evidence", http.StatusConflict)
+		return
+	}
+	if err != nil {
+		dbError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"id": id})
+}
+
+func (e engine) create(w http.ResponseWriter, r *http.Request) {
+	key := r.Header.Get("Idempotency-Key")
+	if !identifier.MatchString(key) {
+		http.Error(w, "valid Idempotency-Key required", http.StatusBadRequest)
+		return
+	}
+	id, err := e.start(r.Context(), "manual:"+key)
+	if err != nil {
+		dbError(w, err)
+		return
+	}
+	w.Header().Set("Location", fmt.Sprintf("/v1/runs/%d", id))
+	writeJSON(w, http.StatusAccepted, map[string]int64{"id": id})
+}
+
+func (e engine) status(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		http.Error(w, "invalid run ID", http.StatusBadRequest)
+		return
+	}
+	var report []byte
+	err = e.db.QueryRow(r.Context(), `SELECT jsonb_build_object(
+        'id', r.id, 'trigger', r.trigger_key, 'priority', r.priority,
+		'strategy_revision', r.strategy_revision, 'strategy_generation', r.strategy_generation,
+        'created_at', r.created_at, 'completed_at', r.completed_at, 'cancelled_at', r.cancelled_at,
+        'tasks', (SELECT jsonb_object_agg(t.name, to_jsonb(t) - 'run_id' - 'name')
+                  FROM evolution_task t WHERE t.run_id=r.id))
+        FROM evolution_run r WHERE r.id=$1`, id).Scan(&report)
+	if errors.Is(err, pgx.ErrNoRows) {
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		dbError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, json.RawMessage(report))
+}

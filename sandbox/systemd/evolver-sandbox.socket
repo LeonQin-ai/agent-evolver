@@ -1,0 +1,14 @@
+[Unit]
+Description=Agent Evolver sandbox submission socket
+
+[Socket]
+ListenStream=/run/evolver-sandbox.sock
+SocketUser=root
+SocketGroup=evolver-submit
+SocketMode=0660
+Accept=yes
+MaxConnections=4
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

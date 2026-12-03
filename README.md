@@ -1,0 +1,139 @@
+# Agent Evolver
+
+Agent Evolver 是独立于 Light Agent 和 Super Agent Platform 的进化控制面。能力流水线从执行轨迹生成、评估和发布声明式策略。代码流水线从已固定的 Git 提交生成研究方案，在 Firecracker 中分别执行基线和候选的可信套件，结合独立评测与签字发布制品。完整设计见 [DESIGN.md](DESIGN.md)。
+
+## 启动
+
+需要 Go 1.23+ 与 PostgreSQL。建一个专用空库，并为连接账户授予创建表的权限。启动时服务会初始化数据库结构。
+
+```powershell
+$env:DATABASE_URL = 'postgres://evolver:password@127.0.0.1:5432/evolver'
+go run .
+```
+
+默认在 `127.0.0.1:8085` 提供本地 HTTP API。默认每天北京时间 03:00 创建一次进化任务，启动晚于当天计划时间时会补建当天任务。可通过 `EVOLUTION_TZ` 和 `EVOLUTION_DAILY_AT` 修改。数据库保证同一日的自动任务只创建一次。重启后继续执行未完成节点。
+
+## 手动跑一次
+
+先提交带有首轮和历史重试结果的样例，再触发并查询一次运行。
+
+```powershell
+$base = 'http://127.0.0.1:8085'
+1..60 | ForEach-Object {
+    $trace = @{id="demo-$_"; category='timeout'; succeeded=$false; retry_succeeded=$true}
+    Invoke-RestMethod -Method Post "$base/v1/traces" -ContentType 'application/json' -Body ($trace | ConvertTo-Json)
+}
+$run = Invoke-RestMethod -Method Post "$base/v1/runs" -Headers @{'Idempotency-Key'='demo-1'}
+Invoke-RestMethod "$base/v1/runs/$($run.id)" | ConvertTo-Json -Depth 10
+```
+
+`GET /health` 检查数据库连通性。`GET /v1/runs` 返回最近 100 次运行。重复轨迹或运行键具有幂等性，复用轨迹 ID 但证据不同会返回 HTTP 409。设置操作员 token 后，可向 `POST /v1/events` 提交 `{"event_id":"api-171","type":"runtime_failure"}`，也可使用 `performance_regression`、`capability_gap` 或 `defensive_review`。事件按优先级调度，使用 `POST /v1/runs/{id}/cancel` 取消未完成的运行。
+
+DAG 采集运行创建前收到的最近 2,000 条轨迹，诊断重复失败，生成带证据 ID 的研究假设，并在留出集回放策略。候选至少需要三条已观测的重试结果，且超过一半成功恢复。筛选通过后生成 Skill、只读 Tool、工作流和 Prompt，并在 `GET /v1/lessons` 提供带来源和回放结果的经验。该指标衡量所观测的重试恢复率，线上收益需对照实验验证。任务与结果随事务提交，进程中断时未提交节点可重新执行。
+
+## 接入 Light Agent
+
+原生接入代码位于 Light Agent 的 `feat/agent-evolver-integration` 分支。 [Light Agent 接入分支](https://github.com/LeonQin-ai/light-agent/tree/feat/agent-evolver-integration)
+
+将 `LIGHT_AGENT_URL` 设置为服务基地址，`LIGHT_AGENT_SOURCE` 设置为该实例的稳定标识。如果服务启用了认证，通过 `LIGHT_AGENT_TOKEN` 提供 Bearer token。适配器每 30 秒读取一次 `/v1/trace/history?limit=100`，去重并保留诊断所需的最少字段。若两个轮询间超过 100 条记录，历史 API 可能丢掉较旧的事件。启用原生文件读取重试后，终止任务轨迹还会携带重试结果。回放数据可另外通过 `POST /v1/traces` 导入。
+
+### 写入 Memory OS
+
+在 Light Agent 进程设置 `COA_EVOLVER_LESSON_TOKEN`，并在 Evolver 设置同一密钥作为 `LIGHT_AGENT_LESSON_TOKEN`。该凭据独立于普通 Light Agent API 凭据。可用 `LIGHT_AGENT_LESSON_URL` 单独指定记忆服务地址，默认使用 `LIGHT_AGENT_URL`。Evolver 从已验证的经验记录发送结构化回放证据，Light Agent 按来源和运行 ID 将其持久化为语义记忆。确认和重试状态可通过操作员接口 `GET /v1/lessons/delivery` 查看。若为同一接收端重新初始化数据库并重新使用运行 ID，应同时更新接收端的来源命名空间。 [Light Agent 记忆接入说明](https://github.com/LeonQin-ai/light-agent/blob/feat/agent-evolver-integration/backend/docs/evolver-memory.md)
+
+## 本地发布和回滚
+
+通过 `EVOLVER_RELEASE_SEED` 为控制面配置独立保管的、Base64 编码的 32 字节 Ed25519 seed，同时通过 `EVOLVER_RELEASE_TOKEN` 配置至少 32 字节的发布操作员 token。未配置签名 seed 时，发布接口关闭。用下面的命令把筛选通过的策略签成声明式能力清单，并切换本地注册表的活动指针。
+
+```powershell
+$operator = @{Authorization="Bearer $env:EVOLVER_RELEASE_TOKEN"}
+$release = Invoke-RestMethod -Method Post "$base/v1/runs/$($run.id)/release" -Headers $operator -ContentType 'application/json' -Body '{"confirm":true}'
+$activate = @{expected=''; target=$release.id} | ConvertTo-Json
+Invoke-RestMethod -Method Post "$base/v1/releases/activate" -Headers $operator -ContentType 'application/json' -Body $activate
+$rollback = @{expected=$release.id} | ConvertTo-Json
+Invoke-RestMethod -Method Post "$base/v1/releases/rollback" -Headers $operator -ContentType 'application/json' -Body $rollback
+```
+
+`expected` 是调用者观察到的当前活动版本 ID。首次激活用空字符串。每次切换到已有制品时都会验证签名。发布操作员可通过 `GET /v1/releases/events` 查看最近 100 条切换记录。`POST /v1/capabilities/retry-eligibility` 返回活动能力的重试决策。设置 Light Agent 的 `LIGHT_AGENT_EVOLVER_RETRY_URL=http://127.0.0.1:8085` 并激活 `tool` 类策略后，原生文件读取可在特定瞬时错误时对同一个已验证的句柄重试一次。回退活动策略会立即影响后续决策。
+
+## 在线调整发现策略
+
+在生产者和 Evolver 之间配置独立的 `EVOLVER_EVIDENCE_TOKEN`，由受信回放服务通过 `POST /v1/evidence/traces` 提交成对证据。普通轨迹及 Light Agent 自动上报的数据仍可用于候选评估。策略晋升使用独立的、未消费的认证证据。控制面比较允许的阈值 2、3、5，要求至少八条受策略影响的样本、净恢复收益至少三条，并保持基线的已恢复案例。晋升事务提交后，新运行开始使用新版本，已有运行遵守创建时固定的版本。
+
+`GET /v1/strategy` 返回版本、代数和审计记录。操作员可携带 `{"expected_generation":1}` 调用 `POST /v1/strategy/rollback`，恢复上个版本并冻结自动晋升。使用最新代数调用 `POST /v1/strategy/resume` 解除冻结。在线替换的对象是受限的发现策略，控制面可执行文件仍采用独立的源码实验、签字和部署流程。
+
+## 生成 C11 格式候选
+
+需要 Git 和 `clang-format`。在可信的本地 Light Agent 仓库上运行以下命令，会以当前提交为基线，在临时 Git worktree 生成补丁和检查结果。
+
+```powershell
+go run . format-patch -repo ../light-agent -path backend/src/runtime/tasklog.c
+```
+
+## 研究、代码实验和独立签字
+
+正式实验需要按 [沙箱说明](sandbox/README.md) 部署 Linux/KVM 执行机、不可变 Guest 镜像和无特权客户端。候选仅可修改配置中允许的源文件，变更通过临时 Git worktree 检查。以受控的 C11 环形队列为例，见 [Guest 套件](evaluation/guest/ringbuf/README.md)。
+
+可信实验配置存放在候选目录之外。所有工具路径、代码库和套件路径使用绝对路径。
+
+```json
+{
+  "git_repository": "/srv/evolver/checkouts/light-agent",
+  "editable_paths": ["backend/src/infra/ringbuf.c"],
+  "archive_paths": ["backend/src/infra/ringbuf.c", "backend/include/infra/ringbuf.h"],
+  "sandbox_binary": "/usr/local/libexec/evolver-sandbox-proxy",
+  "sandbox_config": "/etc/evolver/sandbox-client.json",
+  "sandbox_input_dir": "/srv/evolver/inbox",
+  "python_binary": "/usr/bin/python3",
+  "evaluator": "/opt/agent-evolver/evaluation/evaluate.py",
+  "suite": "/opt/agent-evolver/evaluation/guest/ringbuf/suite.json"
+}
+```
+
+可以手写 `plan.json`，或连接一个研究服务生成方案。可选的研究配置包括 `endpoint`、`model` 以及 `references` HTTPS 地址列表。控制面将固定提交、批准的文件内容及其摘要、目标和参考资料发送到配置的服务。可通过 `EVOLVER_RESEARCH_TOKEN` 提供 Bearer token。研究服务需接受 JSON POST，直接返回以下格式，`references` 需回显请求的 `reference_pins`。
+
+```json
+{
+  "schema": 1,
+  "commit": "<Git commit>",
+  "objective": "Clarify the empty-pop result in the ring buffer",
+  "references": [],
+  "alternatives": [{
+    "id": "clear-output",
+    "rationale": "Clear stale output when no item was returned.",
+    "edits": [{"path": "backend/src/infra/ringbuf.c", "base_sha256": "<original file SHA-256>", "content": "<complete C file>"}]
+  }]
+}
+```
+
+```sh
+agent-evolver research-plan -config trial.json -research provider.json -objective 'Clarify the empty-pop result in the ring buffer' > plan.json
+agent-evolver experiment -config trial.json -plan plan.json -out trial-result
+```
+
+实验保留基线、候选归档、补丁、执行结果和独立评测报告。合法实验可以得出没有合格候选的结果。演示套件无法覆盖独立安全和权限验收，因此保留失败门禁。正式套件需通过 [评测合同](evaluation/README.md) 提供真实、独立的观测。
+
+需要每日自动提交代码实验时，将 `EVOLVER_AUTOMATIC_RESEARCH` 指向包含 `trial_config`、`research_config` 和 `artifact_root` 三个绝对路径的 JSON。每日 DAG 完成后，从证据最多的故障类别创建一个研究任务，任务通过 PostgreSQL 租约恢复。操作员可查询 `GET /v1/runs/{id}/research-job`；自动实验产物仍走独立签字和发布。
+
+评测器选出合格候选时，实验生成 `approval.json`。独立评测方复核真实证据后，用自己的 Ed25519 密钥对该文件的原始字节签名，把 Base64 编码的分离签名交给发布操作员。操作者设置 `EVOLVER_EVALUATION_PUBLIC_KEY`、`EVOLVER_RELEASE_SEED` 和预先创建的绝对 `EVOLVER_CODE_RELEASE_DIR`，然后执行：
+
+```sh
+agent-evolver publish-experiment -config trial.json -out trial-result -signature approval.sig
+```
+
+发布时重新运行评测、校验独立签名，并确认拟发布归档的摘要与评测证据一致。配置同一制品库的控制面通过 `GET /v1/code-releases/{id}` 提供签名清单，通过 `GET /v1/code-releases/{id}/artifact` 提供源码归档。部署运行时仍需用受控流程把归档构建成平台可部署的产物。
+
+## 影子部署、灰度和回滚
+
+根据 [部署文档](deployment/README.md) 配置平台桥接、流量驱动、预先部署的制品和实际遥测。在控制面设置 `EVOLVER_PLATFORM_URL`、独立的 `EVOLVER_PLATFORM_TOKEN` 和发布操作员 token 后，可以通过 `/v1/deployments` 创建影子发布。部署状态持久化，健康门禁通过后由操作员推进至 5% 灰度或稳定，指标异常可自动回退。配置源码制品库后，平台部署只接受该制品库的验签结果。
+
+## 验证
+
+```powershell
+$env:EVOLVER_TEST_DATABASE_URL = $env:DATABASE_URL
+go test -v ./...
+go vet ./...
+python -B -m unittest discover -s evaluation -v
+```
+
+Go 集成测试使用 PostgreSQL 和本地测试服务验证调度、Memory OS 投递、能力发布、候选实验协议、独立审批、验签、策略晋升和灰度回滚。Rust、Linux guest 和真实平台验证见各模块说明。外部研究服务、正式 Guest 镜像、实际平台遥测和在线 Light Agent 由部署环境提供。

@@ -1,0 +1,5 @@
+/.env
+/agent-evolver.exe
+/agent-evolver
+__pycache__/
+*.py[cod]

@@ -1,0 +1,18 @@
+[Unit]
+Description=Agent Evolver isolated experiment service
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/evolver-sandbox-proxy serve --runner /usr/local/bin/evolver-sandbox --config /etc/evolver/sandbox.json --spool /srv/evolver/inbox --uid 1201
+StandardInput=socket
+StandardOutput=null
+StandardError=journal
+KillMode=control-group
+TimeoutStopSec=5s
+RuntimeMaxSec=980s
+PrivateNetwork=yes
+PrivateTmp=yes
+UMask=0022
+MemoryMax=1280M
+TasksMax=64
+CPUQuota=200%

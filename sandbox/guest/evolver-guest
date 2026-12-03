@@ -1,0 +1,201 @@
+#!/usr/bin/python3
+"""Trusted init for the read-only Agent Evolver Firecracker root image."""
+
+import ctypes
+import io
+import json
+import os
+import resource
+import shutil
+import stat
+import struct
+import subprocess
+import tarfile
+from pathlib import Path, PurePosixPath
+
+INPUT = Path("/dev/vdb")
+RESULT = Path("/dev/vdc")
+WORK = Path("/work")
+SOURCE = WORK / "source"
+CONFIG = Path("/etc/evolver-suite.json")
+INPUT_LIMIT = 64 << 20
+OUTPUT_LIMIT = 32 << 10
+RESULT_LIMIT = 512 << 10
+GUEST_UID = 65534
+GUEST_GID = 65534
+LIBC = ctypes.CDLL(None, use_errno=True)
+
+
+def mount(target, fs_type, options):
+    subprocess.run(
+        ["/usr/bin/mount", "-n", "-t", fs_type, "-o", options, fs_type, str(target)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=True,
+    )
+
+
+def capsule():
+    with INPUT.open("rb") as source:
+        if source.read(8) != b"EVOINP1\0":
+            raise ValueError("invalid input disk magic")
+        size, = struct.unpack(">Q", source.read(8))
+        if not 0 < size <= INPUT_LIMIT:
+            raise ValueError("invalid input disk length")
+        data = source.read(size)
+    if len(data) != size:
+        raise ValueError("short input disk")
+    return data
+
+
+def unpack_candidate(data, root):
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
+        total = 0
+        for count, member in enumerate(archive, 1):
+            name = PurePosixPath(member.name)
+            if (
+                count > 20_000
+                or len(member.name) > 1024
+                or name.is_absolute()
+                or ".." in name.parts
+                or "\\" in member.name
+                or member.issparse()
+            ):
+                raise ValueError("unsafe candidate archive path or entry count")
+            target = root.joinpath(*name.parts)
+            if member.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            if not member.isfile() or not name.parts:
+                raise ValueError("candidate archive entries must be regular files or directories")
+            total += member.size
+            if total > INPUT_LIMIT:
+                raise ValueError("candidate data exceeds 64 MiB")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with archive.extractfile(member) as source, target.open("xb") as output:
+                shutil.copyfileobj(source, output, length=64 * 1024)
+            target.chmod(0o755 if member.mode & 0o111 else 0o644)
+    for base, _, files in os.walk(root):
+        os.chown(base, GUEST_UID, GUEST_GID)
+        for item in files:
+            os.chown(Path(base) / item, GUEST_UID, GUEST_GID)
+
+
+def restrict_suite():
+    # PR_SET_NO_NEW_PRIVS prevents setuid utilities in the trusted image from
+    # elevating the unprivileged build and test workload.
+    if LIBC.prctl(38, 1, 0, 0, 0) != 0:
+        raise OSError(ctypes.get_errno(), "prctl(PR_SET_NO_NEW_PRIVS)")
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    resource.setrlimit(resource.RLIMIT_NPROC, (256, 256))
+    resource.setrlimit(resource.RLIMIT_NOFILE, (256, 256))
+    resource.setrlimit(resource.RLIMIT_FSIZE, (128 << 20, 128 << 20))
+
+
+def trusted_suite():
+    data = CONFIG.read_bytes()
+    if len(data) > 16 << 10:
+        raise ValueError("guest suite configuration exceeds 16 KiB")
+    config = json.loads(data)
+    if not isinstance(config, dict) or set(config) != {"argv"}:
+        raise ValueError("expected guest suite argv")
+    argv = config["argv"]
+    if (
+        not isinstance(argv, list)
+        or not argv
+        or len(argv) > 64
+        or any(not isinstance(arg, str) or "\0" in arg for arg in argv)
+        or not Path(argv[0]).is_absolute()
+    ):
+        raise ValueError("guest suite requires absolute executable and argument list")
+    program = Path(argv[0]).resolve(strict=True)
+    info = program.stat()
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_uid != 0
+        or info.st_mode & 0o022
+        or program.is_relative_to(WORK)
+    ):
+        raise ValueError("guest suite program must be root-owned on the read-only image")
+    return argv
+
+
+def execute(argv):
+    directories = [WORK / name for name in ("home", "tmp", "cache")]
+    for directory in directories:
+        directory.mkdir(mode=0o700)
+        os.chown(directory, GUEST_UID, GUEST_GID)
+    env = {
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "HOME": str(directories[0]),
+        "TMPDIR": str(directories[1]),
+        "GOCACHE": str(directories[2]),
+        "GOPROXY": "off",
+        "GOTOOLCHAIN": "local",
+        "LANG": "C.UTF-8",
+    }
+    process = subprocess.Popen(
+        argv, cwd=SOURCE, env=env, stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        user=GUEST_UID, group=GUEST_GID, extra_groups=(),
+        preexec_fn=restrict_suite, start_new_session=True,
+    )
+    output = bytearray()
+    truncated = False
+    with process.stdout:
+        while block := process.stdout.read(64 * 1024):
+            remaining = OUTPUT_LIMIT - len(output)
+            output.extend(block[:remaining])
+            truncated |= len(block) > remaining
+    exit_code = process.wait()
+    if truncated:
+        # The byte bound may end inside the final UTF-8 character.
+        text = output.decode("utf-8", errors="ignore")
+    else:
+        text = output.decode("utf-8")
+    return {
+        "status": "passed" if exit_code == 0 else "failed",
+        "exit_code": exit_code,
+        "output": text,
+        "output_truncated": truncated,
+    }
+
+
+def report(result):
+    payload = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(payload) > RESULT_LIMIT - 16:
+        raise ValueError("guest result exceeds fixed disk capacity")
+    with RESULT.open("r+b") as disk:
+        disk.write(b"EVOSBX1\0" + struct.pack(">Q", len(payload)) + payload)
+        disk.flush()
+        os.fsync(disk.fileno())
+
+
+def main():
+    if os.getpid() != 1:
+        raise SystemExit("evolver-guest must run as a Firecracker guest init")
+    mount("/proc", "proc", "nosuid,nodev,noexec,hidepid=2")
+    if "init=/usr/local/libexec/evolver-guest" not in Path("/proc/cmdline").read_text().split():
+        raise SystemExit("guest boot arguments do not include the Evolver init")
+    try:
+        mount("/dev", "devtmpfs", "nosuid,noexec,mode=0755")
+        INPUT.chmod(0o400)
+        RESULT.chmod(0o600)
+        mount(WORK, "tmpfs", "nosuid,nodev,size=192m,mode=0755")
+        argv = trusted_suite()
+        SOURCE.mkdir()
+        unpack_candidate(capsule(), SOURCE)
+        result = execute(argv)
+    except Exception as err:
+        result = {"status": "error", "error": str(err).encode("utf-8", "replace")[:2048].decode("utf-8", "ignore")}
+    try:
+        report(result)
+    finally:
+        # x86 reboot=k terminates the Firecracker VM cleanly.
+        if LIBC.reboot(0x01234567) != 0:
+            raise OSError(ctypes.get_errno(), "guest reboot")
+
+
+if __name__ == "__main__":
+    main()

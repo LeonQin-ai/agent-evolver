@@ -1,0 +1,132 @@
+#!/usr/bin/python3 -I
+"""Unprivileged CLI and socket-activated proxy for the Evolver jailer."""
+
+import argparse
+import json
+import os
+import re
+import socket
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+NAME = re.compile(rb"[A-Za-z0-9][A-Za-z0-9_.-]{0,122}\.tar")
+REPORT_LIMIT = 512 << 10
+SERVER_TIMEOUT = 960
+
+
+def bad_report(reason):
+    return json.dumps({
+        "status": "error",
+        "duration_ms": 0,
+        "output_truncated": False,
+        "error": reason,
+    }).encode("utf-8") + b"\n"
+
+
+def read_message(connection, limit, seconds):
+    end = time.monotonic() + seconds
+    data = bytearray()
+    while len(data) <= limit:
+        remaining = end - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("sandbox IPC message timed out")
+        connection.settimeout(remaining)
+        block = connection.recv(min(64 << 10, limit + 1 - len(data)))
+        if not block:
+            return bytes(data)
+        data.extend(block)
+    raise ValueError("sandbox IPC message exceeds limit")
+
+
+def candidate_name(input_path, spool):
+    if not input_path.is_absolute() or not spool.is_absolute() or input_path.parent != spool:
+        raise ValueError("candidate file must be directly in the configured spool")
+    name = os.fsencode(input_path.name)
+    if not NAME.fullmatch(name):
+        raise ValueError("invalid candidate basename")
+    return name
+
+
+def run_client(config, input_path):
+    with config.open("rb") as stream:
+        raw = stream.read(4097)
+    if len(raw) > 4096:
+        raise ValueError("sandbox client config exceeds 4 KiB")
+    settings = json.loads(raw)
+    if not isinstance(settings, dict) or set(settings) != {"socket", "spool", "response_timeout"}:
+        raise ValueError("invalid sandbox client config fields")
+    sock = Path(settings["socket"])
+    seconds = settings["response_timeout"]
+    if not sock.is_absolute() or type(seconds) is not int or not 1 <= seconds <= SERVER_TIMEOUT + 10:
+        raise ValueError("invalid sandbox endpoint or response timeout")
+    name = candidate_name(input_path, Path(settings["spool"]))
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+        connection.settimeout(3)
+        connection.connect(str(sock))
+        connection.sendall(name)
+        connection.shutdown(socket.SHUT_WR)
+        result = read_message(connection, REPORT_LIMIT, seconds)
+    report = json.loads(result)
+    if not isinstance(report, dict) or report.get("status") not in ("passed", "failed", "timeout", "error"):
+        raise ValueError("sandbox service returned an invalid result")
+    sys.stdout.buffer.write(result)
+    return int(report["status"] == "error")
+
+
+def serve_one(connection, settings):
+    if not all(path.is_absolute() for path in (settings.runner, settings.config, settings.spool)):
+        raise ValueError("service requires absolute operator paths")
+    if settings.uid <= 0:
+        raise ValueError("service requires a non-root caller UID")
+    data = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+    _, caller_uid, _ = struct.unpack("3i", data)
+    if caller_uid != settings.uid:
+        return bad_report("sandbox caller UID is not authorized")
+    name = read_message(connection, 128, 3)
+    if not NAME.fullmatch(name):
+        return bad_report("invalid candidate basename")
+    result = subprocess.run(
+        [settings.runner, "run", "--config", settings.config, "--input", settings.spool / os.fsdecode(name)],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        env={"PATH": "/usr/bin:/bin"}, timeout=SERVER_TIMEOUT, check=False,
+    )
+    if result.returncode not in (0, 1) or not 0 < len(result.stdout) <= REPORT_LIMIT:
+        return bad_report("sandbox adapter did not return a valid result")
+    return result.stdout
+
+
+def main():
+    cli = argparse.ArgumentParser()
+    commands = cli.add_subparsers(dest="command", required=True)
+    run = commands.add_parser("run")
+    run.add_argument("--config", type=Path, required=True)
+    run.add_argument("--input", type=Path, required=True)
+    serve = commands.add_parser("serve")
+    for flag in ("runner", "config", "spool"):
+        serve.add_argument(f"--{flag}", type=Path, required=True)
+    serve.add_argument("--uid", type=int, required=True)
+    args = cli.parse_args()
+    if args.command == "run":
+        try:
+            return run_client(args.config, args.input)
+        except (OSError, ValueError, TypeError) as error:
+            sys.stdout.buffer.write(bad_report(str(error)))
+            return 1
+    with socket.socket(fileno=0) as connection:
+        try:
+            data = serve_one(connection, args)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            data = bad_report("sandbox service could not complete the request")
+        connection.settimeout(3)
+        try:
+            connection.sendall(data)
+        except OSError:
+            return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
