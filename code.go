@@ -62,7 +62,8 @@ func formatCandidate(ctx context.Context, repo, currentPath string) (_ codeCandi
 		name, _, _ := strings.Cut(variable, "=")
 		switch strings.ToUpper(name) {
 		case "DATABASE_URL", "LIGHT_AGENT_TOKEN", "LIGHT_AGENT_LESSON_TOKEN", "EVOLVER_RELEASE_SEED",
-			"EVOLVER_RELEASE_TOKEN", "EVOLVER_EVIDENCE_TOKEN", "EVOLVER_RESEARCH_TOKEN", "EVOLVER_PLATFORM_TOKEN":
+			"EVOLVER_RELEASE_TOKEN", "EVOLVER_EVIDENCE_TOKEN", "EVOLVER_RESEARCH_TOKEN", "EVOLVER_PLATFORM_TOKEN",
+			"EVOLVER_SANDBOX_TOKEN":
 			continue
 		}
 		childEnv = append(childEnv, variable)

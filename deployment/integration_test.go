@@ -48,6 +48,9 @@ func TestIntegratedSignedCanaryAndRollback(t *testing.T) {
 	origin := func(sha, label string, isCandidate bool) *httptest.Server {
 		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/ready" {
+				if !isCandidate {
+					time.Sleep(8 * time.Millisecond)
+				}
 				if isCandidate && !readiness.Load() {
 					http.Error(w, "not ready", 503)
 					return

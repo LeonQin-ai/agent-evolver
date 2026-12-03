@@ -65,21 +65,13 @@ func trustedCommand(ctx context.Context, limit int64, binary string, args ...str
 func (c trialConfig) measure(ctx context.Context, archive string) (sandboxResult, error) {
 	call, cancel := context.WithTimeout(ctx, 30*time.Minute)
 	defer cancel()
-	source, err := os.Open(archive)
-	if err != nil {
-		return sandboxResult{}, err
+	var output []byte
+	var err error
+	if c.SandboxURL != "" {
+		output, err = remoteSandbox(call, c.SandboxURL, os.Getenv("EVOLVER_SANDBOX_TOKEN"), archive)
+	} else {
+		output, err = c.localMeasurement(call, archive)
 	}
-	defer source.Close()
-	spool, err := os.CreateTemp(c.SandboxInputDir, "candidate-*.tar")
-	if err != nil {
-		return sandboxResult{}, err
-	}
-	defer os.Remove(spool.Name())
-	_, err = io.Copy(spool, source)
-	if err = errors.Join(err, spool.Close()); err != nil {
-		return sandboxResult{}, err
-	}
-	output, err := trustedCommand(call, 512<<10, c.SandboxBinary, "run", "--config", c.SandboxConfig, "--input", spool.Name())
 	if err != nil {
 		return sandboxResult{}, err
 	}
@@ -97,6 +89,24 @@ func (c trialConfig) measure(ctx context.Context, archive string) (sandboxResult
 		return vm, fmt.Errorf("sandbox infrastructure reported %q", vm.Status)
 	}
 	return vm, nil
+}
+
+func (c trialConfig) localMeasurement(ctx context.Context, archive string) ([]byte, error) {
+	source, err := os.Open(archive)
+	if err != nil {
+		return nil, err
+	}
+	defer source.Close()
+	spool, err := os.CreateTemp(c.SandboxInputDir, "candidate-*.tar")
+	if err != nil {
+		return nil, err
+	}
+	defer os.Remove(spool.Name())
+	_, err = io.Copy(spool, source)
+	if err = errors.Join(err, spool.Close()); err != nil {
+		return nil, err
+	}
+	return trustedCommand(ctx, 512<<10, c.SandboxBinary, "run", "--config", c.SandboxConfig, "--input", spool.Name())
 }
 
 func guestMeasurements(output string) (measuredCandidate, error) {

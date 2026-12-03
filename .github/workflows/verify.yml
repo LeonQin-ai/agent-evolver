@@ -1,0 +1,97 @@
+name: Verify
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  control-plane:
+    if: github.event_name != 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-24.04, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: go test -mod=readonly -count=1 ./...
+      - run: go vet -mod=readonly ./...
+      - run: go build -mod=readonly ./...
+      - run: python -B -m unittest discover -s evaluation -v
+      - uses: actions/checkout@v6
+        with:
+          repository: LeonQin-ai/light-agent
+          ref: ebd4184a9d875714a30edb7ba3f264d1e68899b3
+          path: light-agent-native
+          persist-credentials: false
+      - name: Build and verify native Light Agent on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          & ./light-agent-native/backend/build.ps1 cli
+          & ./light-agent-native/backend/build.ps1 test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & ./light-agent-native/backend/build/light-agent-test.exe --evolver-native-retry
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:COA_EVOLVER_TEST_BINARY = (Resolve-Path light-agent-native/backend/build/light-agent.exe).Path
+          python -B light-agent-native/backend/tests/test_evolver_lessons_e2e.py -v
+      - name: Build and verify native Light Agent on Linux and macOS
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          cmake -S light-agent-native/backend -B light-agent-native/backend/build -DCMAKE_BUILD_TYPE=Release
+          cmake --build light-agent-native/backend/build --target light-agent -j 3
+          export COA_EVOLVER_TEST_BINARY="$PWD/light-agent-native/backend/build/light-agent"
+          test -x "$COA_EVOLVER_TEST_BINARY"
+          python -B light-agent-native/backend/tests/test_evolver_lessons_e2e.py -v
+
+  postgres-and-sandbox:
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: ci-postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      EVOLVER_TEST_DATABASE_URL: postgres://postgres:ci-postgres@127.0.0.1:5432/postgres?sslmode=disable
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - run: go test -mod=readonly -count=1 -v ./...
+      - run: cargo test --locked --manifest-path sandbox/Cargo.toml
+      - run: python3 -B -m unittest discover -s sandbox/guest -v
+      - run: python3 -B -m unittest discover -s sandbox/systemd -v
+
+  firecracker:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: cargo build --locked --release --manifest-path sandbox/Cargo.toml
+      - run: bash sandbox/ci_kvm.sh

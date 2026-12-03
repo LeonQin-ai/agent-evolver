@@ -3,3 +3,4 @@ sandbox/evolver-sandbox-proxy text eol=lf
 sandbox/guest/evolver-guest text eol=lf
 sandbox/guest/smoke-suite text eol=lf
 sandbox/systemd/* text eol=lf
+sandbox/*.sh text eol=lf

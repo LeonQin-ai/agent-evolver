@@ -74,3 +74,9 @@ python3 smoke_kvm.py --sandbox /usr/local/libexec/evolver-sandbox-proxy \
 ```
 
 该命令通过代理发送最小源码包，验证真实 Guest 中的输入投递、执行身份、根盘只读、数据盘权限和无虚拟网卡。只有检查全部通过才退出 0。
+
+## Windows、Linux 和 macOS 接入
+
+Windows、macOS 和 Linux 控制面使用同一试验配置。需要远程执行时，在 `trial.json` 中设置 `"sandbox_url":"https://sandbox.example.org"`，并省略 `sandbox_binary`、`sandbox_config`、`sandbox_input_dir`。在控制面设置 `EVOLVER_SANDBOX_TOKEN`，与执行节点的网关凭据一致。控制面向固定的 `/v1/sandbox/run` 上传归档，由 Linux 节点运行绑定的可信套件并返回测量。
+
+GitHub Actions 的 Verify 工作流在三种系统上构建和测试控制面及 Light Agent 接入。在可访问 KVM 的临时 Linux x86_64 主机上，`bash sandbox/ci_kvm.sh` 会准备测试镜像、启动真正的 Firecracker 并验证隔离。该测试也可通过手动触发 Verify 工作流运行。

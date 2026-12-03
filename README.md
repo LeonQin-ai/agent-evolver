@@ -13,6 +13,8 @@ go run .
 
 默认在 `127.0.0.1:8085` 提供本地 HTTP API。默认每天北京时间 03:00 创建一次进化任务，启动晚于当天计划时间时会补建当天任务。可通过 `EVOLUTION_TZ` 和 `EVOLUTION_DAILY_AT` 修改。数据库保证同一日的自动任务只创建一次。重启后继续执行未完成节点。
 
+控制面、Light Agent 原生接入及流量组件可在 Windows、Linux 和 macOS 运行。Firecracker 执行节点使用 Linux x86_64 和 KVM。Windows、macOS 以及其他 Linux 控制面可通过 HTTPS 连接同一个实验节点；配置及 CI 验收见 [三端接入说明](sandbox/README.md)。
+
 ## 手动跑一次
 
 先提交带有首轮和历史重试结果的样例，再触发并查询一次运行。
@@ -68,6 +70,8 @@ Invoke-RestMethod -Method Post "$base/v1/releases/rollback" -Headers $operator -
 $env:EVOLVER_TEST_DATABASE_URL = 'postgres://evolver:password@127.0.0.1:5432/evolver_test'
 go test -count=1 -run 'TestPersistentDAG/online_discovery_strategy' -v .
 ```
+
+在 8085 端口空闲且 `go`、`psql` 已在 PATH 中时，运行 `python examples/strategy_demo.py` 可启动真实 HTTP 进程并完整重复晋升、下一次候选变化和回滚。脚本自行清理临时服务和数据库 schema。
 
 ## 生成 C11 格式候选
 

@@ -51,15 +51,30 @@ type trialConfig struct {
 	SandboxBinary   string   `json:"sandbox_binary"`
 	SandboxConfig   string   `json:"sandbox_config"`
 	SandboxInputDir string   `json:"sandbox_input_dir"`
+	SandboxURL      string   `json:"sandbox_url"`
 	PythonBinary    string   `json:"python_binary"`
 	Evaluator       string   `json:"evaluator"`
 	Suite           string   `json:"suite"`
 }
 
 func (c trialConfig) validate() error {
-	for _, name := range []string{c.GitRepository, c.SandboxBinary, c.SandboxConfig, c.SandboxInputDir, c.PythonBinary, c.Evaluator, c.Suite} {
+	for _, name := range []string{c.GitRepository, c.PythonBinary, c.Evaluator, c.Suite} {
 		if !filepath.IsAbs(name) {
 			return errors.New("trial repository and trusted tool configuration paths must be absolute")
+		}
+	}
+	if c.SandboxURL == "" {
+		for _, name := range []string{c.SandboxBinary, c.SandboxConfig, c.SandboxInputDir} {
+			if !filepath.IsAbs(name) {
+				return errors.New("local sandbox paths must be absolute")
+			}
+		}
+	} else {
+		if c.SandboxBinary != "" || c.SandboxConfig != "" || c.SandboxInputDir != "" {
+			return errors.New("sandbox_url and local sandbox paths are mutually exclusive")
+		}
+		if _, err := sandboxEndpoint(c.SandboxURL); err != nil {
+			return err
 		}
 	}
 	if len(c.EditablePaths) < 1 || len(c.EditablePaths) > 12 || len(c.ArchivePaths) < 1 || len(c.ArchivePaths) > 32 {
@@ -81,7 +96,8 @@ func (c trialConfig) validate() error {
 func isTrustPath(name string) bool {
 	name = strings.ToLower(name)
 	switch name {
-	case "main.go", "release.go", "source_release.go", "approval.go", "trial.go", "experiment.go", "research.go", "code.go", "capability.go", "strategy.go":
+	case "main.go", "release.go", "source_release.go", "approval.go", "trial.go", "experiment.go", "remote_sandbox.go",
+		"research.go", "code.go", "capability.go", "strategy.go":
 		return true
 	}
 	return strings.HasPrefix(name, "sandbox/") || strings.HasPrefix(name, "deployment/") ||
