@@ -17,6 +17,12 @@ CREATE TABLE IF NOT EXISTS evolution_trace (
     CHECK (retry_succeeded IS NULL OR NOT succeeded)
 );
 
+CREATE TABLE IF NOT EXISTS evolution_trace_cursor (
+    source text PRIMARY KEY,
+    endpoint text NOT NULL,
+    cursor text NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS evolution_task (
     run_id bigint NOT NULL REFERENCES evolution_run(id),
     name text NOT NULL,
@@ -120,3 +126,72 @@ CREATE TABLE IF NOT EXISTS evolution_lesson_delivery (
 );
 
 ALTER TABLE evolution_lesson_delivery ADD COLUMN IF NOT EXISTS record_id text;
+
+CREATE TABLE IF NOT EXISTS evolution_progress_event (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    run_id bigint NOT NULL REFERENCES evolution_run(id) ON DELETE CASCADE,
+    scope text NOT NULL CHECK (scope IN ('run','task','automatic')),
+    stage text NOT NULL CHECK (stage ~ '^[a-z][a-z0-9_]{0,47}$'),
+    event text NOT NULL CHECK (event IN ('queued','started','completed','failed','cancelled')),
+    attempt integer CHECK (attempt > 0),
+    occurred_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+
+CREATE INDEX IF NOT EXISTS evolution_progress_event_run ON evolution_progress_event(run_id, id);
+
+CREATE OR REPLACE FUNCTION record_evolution_progress_event(
+    p_run_id bigint, p_scope text, p_stage text, p_event text, p_attempt integer
+) RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+    -- Allocate the cursor only after taking the run's transaction lock so
+    -- concurrent commits cannot make an earlier cursor visible too late.
+    PERFORM pg_advisory_xact_lock(hashtextextended('evolver.run-progress/' || p_run_id, 0));
+    INSERT INTO evolution_progress_event(run_id, scope, stage, event, attempt)
+    VALUES (p_run_id, p_scope, p_stage, p_event, p_attempt);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION capture_evolution_progress_event()
+RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_TABLE_NAME = 'evolution_run' THEN
+        IF TG_OP = 'INSERT' THEN
+            PERFORM record_evolution_progress_event(NEW.id, 'run', 'run', 'queued', NULL);
+        ELSIF OLD.completed_at IS NULL AND NEW.completed_at IS NOT NULL THEN
+            PERFORM record_evolution_progress_event(NEW.id, 'run', 'run', 'completed', NULL);
+        ELSIF OLD.cancelled_at IS NULL AND NEW.cancelled_at IS NOT NULL THEN
+            PERFORM record_evolution_progress_event(NEW.id, 'run', 'run', 'cancelled', NULL);
+        END IF;
+    ELSIF TG_TABLE_NAME = 'evolution_task' THEN
+        IF OLD.state <> 'completed' AND NEW.state = 'completed' THEN
+            PERFORM record_evolution_progress_event(NEW.run_id, 'task', NEW.name, 'completed', NULL);
+        END IF;
+    ELSIF TG_TABLE_NAME = 'evolution_research_job' THEN
+        IF TG_OP = 'INSERT' THEN
+            PERFORM record_evolution_progress_event(NEW.run_id, 'automatic', 'automatic_research', 'queued', NULL);
+        ELSIF NEW.state <> OLD.state OR NEW.attempts <> OLD.attempts THEN
+            IF NEW.state = 'running' THEN
+                PERFORM record_evolution_progress_event(NEW.run_id, 'automatic', 'automatic_research', 'started', NEW.attempts);
+            ELSIF NEW.state IN ('completed','failed') THEN
+                PERFORM record_evolution_progress_event(NEW.run_id, 'automatic', 'automatic_research', NEW.state, NULLIF(NEW.attempts, 0));
+            END IF;
+        END IF;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS evolution_run_progress_event ON evolution_run;
+CREATE TRIGGER evolution_run_progress_event
+    AFTER INSERT OR UPDATE OF completed_at, cancelled_at ON evolution_run
+    FOR EACH ROW EXECUTE FUNCTION capture_evolution_progress_event();
+
+DROP TRIGGER IF EXISTS evolution_task_progress_event ON evolution_task;
+CREATE TRIGGER evolution_task_progress_event
+    AFTER UPDATE OF state ON evolution_task
+    FOR EACH ROW EXECUTE FUNCTION capture_evolution_progress_event();
+
+DROP TRIGGER IF EXISTS evolution_research_progress_event ON evolution_research_job;
+CREATE TRIGGER evolution_research_progress_event
+    AFTER INSERT OR UPDATE OF state, attempts ON evolution_research_job
+    FOR EACH ROW EXECUTE FUNCTION capture_evolution_progress_event();

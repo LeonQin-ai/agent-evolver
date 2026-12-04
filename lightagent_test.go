@@ -2,11 +2,27 @@ package main
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 )
+
+func TestPaginationDetectsLegacyPrefixResponse(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `[{"id":1,"status":"DONE","ts":1000,"spans":[]}]`)
+	}))
+	defer server.Close()
+	adapter, err := newLightAgent(server.URL, "legacy", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, err := adapter.fetchPage(context.Background(), "")
+	if !errors.Is(err, errLegacyTraceHistory) || len(page.Records) != 1 {
+		t.Fatalf("expected legacy array detection, got %+v %v", page, err)
+	}
+}
 
 func TestLightAgentHistory(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

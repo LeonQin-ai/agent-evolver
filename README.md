@@ -37,7 +37,29 @@ DAG 采集运行创建前收到的最近 2,000 条轨迹，诊断重复失败，
 
 原生接入代码位于 Light Agent 的 `feat/agent-evolver-integration` 分支。 [Light Agent 接入分支](https://github.com/LeonQin-ai/light-agent/tree/feat/agent-evolver-integration)
 
-将 `LIGHT_AGENT_URL` 设置为服务基地址，`LIGHT_AGENT_SOURCE` 设置为该实例的稳定标识。如果服务启用了认证，通过 `LIGHT_AGENT_TOKEN` 提供 Bearer token。适配器每 30 秒读取一次 `/v1/trace/history?limit=100`，去重并保留诊断所需的最少字段。若两个轮询间超过 100 条记录，历史 API 可能丢掉较旧的事件。启用原生文件读取重试后，终止任务轨迹还会携带重试结果。回放数据可另外通过 `POST /v1/traces` 导入。
+将 `LIGHT_AGENT_URL` 设置为服务基地址，`LIGHT_AGENT_SOURCE` 设置为该实例的稳定标识。如果服务启用了认证，通过 `LIGHT_AGENT_TOKEN` 提供 Bearer token。适配器每 30 秒读取一次分页日志，每个来源的游标与证据在同一事务提交。日志被截断或轮换时会明确报告游标失效。尚未支持分页的旧版 Light Agent 继续使用最近 100 条的历史接口。启用原生文件读取重试后，终止任务轨迹还会携带重试结果。回放数据可另外通过 `POST /v1/traces` 导入。
+
+设置 `LIGHT_AGENT_SOURCES_FILE` 可以增加来源。配置文件填写实例标识、基地址和可选的令牌环境变量名。每个实例保留自己的游标和去重范围。
+
+```json
+[
+  {"id":"team-a","url":"https://light-agent.example.com","token_env":"TEAM_A_LIGHT_AGENT_TOKEN"}
+]
+```
+
+### 每日运行与过程记录
+
+到达每日调度时间时，控制面先尝试补采一次 Light Agent 轨迹，再创建 `daily:YYYY-MM-DD` 运行。暂时无法采集时，当天的流程继续使用已有证据。
+
+运营端可携带发布操作员令牌读取 `GET /v1/runs/{id}/progress`。记录来源是 PostgreSQL 中实际发生的运行、任务和实验状态变更。支持用 `after` 游标分页补读，可选 `since` 采用 RFC3339 格式。记录中只有阶段、状态和时间等进度字段。
+
+在本地测试数据库中，下面的命令会用 Light Agent 的正常聊天 API 运行文件任务，根据真实文件工具结果形成回放证据，等待下一次日程到时并观看自动晋升。默认使用本地可控规划器。可用 `--model-config` 选择明确配置的模型。
+
+```powershell
+$env:EVOLVER_TEST_DATABASE_URL = 'postgres://postgres@127.0.0.1:5432/postgres?sslmode=disable'
+go build -o agent-evolver.exe .
+python examples/daily_usage_demo.py --evolver ./agent-evolver.exe --light-agent ../light-agent/backend/build/light-agent.exe
+```
 
 ### 写入 Memory OS
 

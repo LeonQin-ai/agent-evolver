@@ -108,6 +108,9 @@ func (e engine) step(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("run %d has no runnable task: %w", id, err)
 	}
+	if err := recordRunProgress(ctx, tx, id, "task", name, "started", 0); err != nil {
+		return false, err
+	}
 
 	var result any
 	if name == "collect" {

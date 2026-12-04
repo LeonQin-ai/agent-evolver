@@ -91,7 +91,11 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	source, err := newLightAgent(os.Getenv("LIGHT_AGENT_URL"), os.Getenv("LIGHT_AGENT_SOURCE"), os.Getenv("LIGHT_AGENT_TOKEN"))
+	primary, err := newLightAgent(os.Getenv("LIGHT_AGENT_URL"), os.Getenv("LIGHT_AGENT_SOURCE"), os.Getenv("LIGHT_AGENT_TOKEN"))
+	if err != nil {
+		return err
+	}
+	sources, err := lightAgentSources(primary, os.Getenv("LIGHT_AGENT_SOURCES_FILE"))
 	if err != nil {
 		return err
 	}
@@ -193,7 +197,7 @@ func run() error {
 			automatic.work(ctx)
 		}()
 	}
-	if source != nil {
+	for _, source := range sources {
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
@@ -215,7 +219,11 @@ func run() error {
 	workers.Add(1)
 	go func() {
 		defer workers.Done()
-		e.work(ctx, location, at)
+		var refresh func(context.Context) error
+		if len(sources) != 0 {
+			refresh = func(call context.Context) error { return refreshLightAgentSources(call, e, sources) }
+		}
+		e.work(ctx, location, at, refresh)
 	}()
 	server := &http.Server{
 		Addr: listen, Handler: e.routes(key, operatorToken, extensions...),
@@ -240,14 +248,24 @@ func run() error {
 	}
 }
 
-func (e engine) work(ctx context.Context, location *time.Location, at time.Time) {
+func (e engine) work(ctx context.Context, location *time.Location, at time.Time, refresh func(context.Context) error) {
 	ticks := time.NewTicker(time.Second)
 	defer ticks.Stop()
 	var lastDate string
+	var refreshedDate string
 	for ctx.Err() == nil {
 		now := time.Now().In(location)
 		date := now.Format(time.DateOnly)
 		if date != lastDate && now.Hour()*60+now.Minute() >= at.Hour()*60+at.Minute() {
+			if refresh != nil && refreshedDate != date {
+				refreshedDate = date
+				call, cancel := context.WithTimeout(ctx, 15*time.Second)
+				err := refresh(call)
+				cancel()
+				if err != nil && ctx.Err() == nil {
+					log.Printf("daily trace refresh: %v", err)
+				}
+			}
 			call, cancel := context.WithTimeout(ctx, 5*time.Second)
 			_, err := e.start(call, "daily:"+date)
 			cancel()
@@ -292,6 +310,7 @@ func (e engine) routes(key ed25519.PrivateKey, operatorToken string, extensions 
 	if operatorToken != "" {
 		mux.HandleFunc("POST /v1/events", authorizedOperator(operatorToken, e.event))
 		mux.HandleFunc("POST /v1/runs/{id}/cancel", authorizedOperator(operatorToken, e.cancel))
+		mux.HandleFunc("GET /v1/runs/{id}/progress", authorizedOperator(operatorToken, e.runProgress))
 		mux.HandleFunc("POST /v1/strategy/rollback", authorizedOperator(operatorToken, e.changeStrategy("rollback")))
 		mux.HandleFunc("POST /v1/strategy/resume", authorizedOperator(operatorToken, e.changeStrategy("resume")))
 	}

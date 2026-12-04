@@ -210,7 +210,7 @@ func TestPersistentDAG(t *testing.T) {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			(engine{db}).work(workerCtx, time.UTC, time.Time{})
+			(engine{db}).work(workerCtx, time.UTC, time.Time{}, nil)
 		}()
 		date := "daily:" + time.Now().UTC().Format(time.DateOnly)
 		var count int
@@ -318,6 +318,81 @@ func TestPersistentDAG(t *testing.T) {
 		}
 		if report := call(http.MethodGet, again, "", "", 200); !strings.Contains(report.Body.String(), `"insufficient_fresh_evidence"`) {
 			t.Fatalf("consumed strategy evidence was reused: %s", report.Body)
+		}
+	})
+
+	t.Run("lossless native trace paging", func(t *testing.T) {
+		var calls atomic.Int32
+		var expired atomic.Bool
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/v1/trace/history/page" || r.URL.Query().Get("limit") != "100" {
+				http.NotFound(w, r)
+				return
+			}
+			calls.Add(1)
+			if expired.Load() {
+				w.WriteHeader(http.StatusConflict)
+				return
+			}
+			rows := []map[string]any{}
+			var next string
+			var offset, count int
+			more := true
+			switch r.URL.Query().Get("after") {
+			case "":
+				next, count = "first page", 100
+			case "first page":
+				next, offset, count = "second", 100, 100
+			case "second":
+				next = "empty scanned page"
+			case "empty scanned page":
+				next, offset, count, more = "finished", 200, 5, false
+			case "finished":
+				next, more = "finished", false
+			default:
+				t.Error("unexpected native trace cursor")
+				http.Error(w, "bad cursor", 400)
+				return
+			}
+			for i := range count {
+				rows = append(rows, map[string]any{"id": offset + i, "status": "DONE", "ts": 1700000000000, "spans": []any{}})
+			}
+			writeJSON(w, 200, map[string]any{"records": rows, "next_cursor": next, "has_more": more})
+		}))
+		defer server.Close()
+		adapter, err := newLightAgent(server.URL, "paged-native", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		traceCount := func() int {
+			t.Helper()
+			var count int
+			if err := db.QueryRow(ctx, "SELECT count(*) FROM evolution_trace WHERE id LIKE 'la-%'").Scan(&count); err != nil {
+				t.Fatal(err)
+			}
+			return count
+		}
+		if err := adapter.collect(ctx, engine{db}); err != nil {
+			t.Fatal(err)
+		}
+		if calls.Load() != 4 || traceCount() != 205 {
+			t.Fatalf("journal backlog interrupted: page requests=%d, trace count=%d", calls.Load(), traceCount())
+		}
+		restarted, err := newLightAgent(server.URL, "paged-native", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := restarted.collect(ctx, engine{db}); err != nil || calls.Load() != 5 || traceCount() != 205 {
+			t.Fatalf("restarted collector lost its position: %v, pages=%d, traces=%d", err, calls.Load(), traceCount())
+		}
+		expired.Store(true)
+		if err := restarted.collect(ctx, engine{db}); err == nil || !strings.Contains(err.Error(), "cursor expired") {
+			t.Fatalf("cursor expiration was hidden: %v", err)
+		}
+		var cursor string
+		if err := db.QueryRow(ctx, "SELECT cursor FROM evolution_trace_cursor WHERE source='paged-native'").Scan(&cursor); err != nil ||
+			cursor != "finished" {
+			t.Fatalf("cursor position was lost after journal expiration: %q %v", cursor, err)
 		}
 	})
 }

@@ -134,16 +134,33 @@ func (a automaticResearch) work(ctx context.Context) {
 func (a automaticResearch) runJob(parent context.Context, job researchJob) {
 	ctx, cancel := context.WithTimeout(parent, 70*time.Minute)
 	defer cancel()
+	progress := func(stage, event string) {
+		call, done := context.WithTimeout(parent, 5*time.Second)
+		defer done()
+		if err := recordRunProgress(call, a.db, job.RunID, "automatic", stage, event, job.Attempt); err != nil && parent.Err() == nil {
+			log.Printf("automatic research progress %d: %v", job.ID, err)
+		}
+	}
 	objective := fmt.Sprintf("Investigate recurring %q failures from local evolution run %d. Propose and compare routine software reliability, test or performance improvements within the approved source files.", job.Category, job.RunID)
+	progress("research_plan", "started")
 	planCtx, stop := context.WithTimeout(ctx, 2*time.Minute)
 	plan, err := a.research.plan(planCtx, a.trial, objective, a.token)
 	stop()
 	root := filepath.Join(a.settings.ArtifactRoot, fmt.Sprintf("run-%d-attempt-%d", job.RunID, job.Attempt))
 	var selected *string
 	if err == nil {
+		progress("research_plan", "completed")
+		progress("experiment", "started")
 		var report trialReport
 		report, err = a.trial.runExperiment(ctx, plan, root)
 		selected = report.Selected
+		if err == nil {
+			progress("experiment", "completed")
+		} else if parent.Err() == nil {
+			progress("experiment", "failed")
+		}
+	} else if parent.Err() == nil {
+		progress("research_plan", "failed")
 	}
 	if parent.Err() != nil {
 		return
