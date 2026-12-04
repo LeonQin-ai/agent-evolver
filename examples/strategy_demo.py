@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlencode, urlsplit, urlunsplit
 
@@ -125,13 +126,17 @@ def seed(token):
         ("train-bad", "unrecoverable", 2, False, False),
         ("audit-bad", "unrecoverable", 12, False, True),
     )
+    receipts = {"training": 0, "audit": 0}
     for prefix, category, count, recovered, audit in cohorts:
         for key in trace_ids(prefix, count, audit):
-            fetch(
+            receipt = fetch(
                 "POST", "/v1/evidence/traces",
                 body={"id": key, "category": category, "succeeded": False, "retry_succeeded": recovered},
                 headers={"Authorization": f"Bearer {token}"},
             )
+            require(receipt["id"] == key, "Evidence receipt did not match the submitted trace.")
+            receipts["audit" if audit else "training"] += 1
+    return receipts
 
 
 def run_strategy(key):
@@ -155,9 +160,11 @@ def proposals(run):
     return run["tasks"]["propose"]["result"]
 
 
-def verify(operator, evidence):
-    check_state(fetch("GET", "/v1/strategy"), 0, 0, 2, False)
-    seed(evidence)
+def verify(operator, evidence, observe):
+    baseline = fetch("GET", "/v1/strategy")
+    check_state(baseline, 0, 0, 2, False)
+    observe("baseline", {key: baseline[key] for key in ("revision", "generation", "min_failures", "frozen")})
+    observe("evidence", seed(evidence))
     first = run_strategy("demo-promote")
     shadow = first["tasks"]["strategy_shadow"]["result"]
     require(first["strategy_revision"] == 0 and shadow["action"] == "promoted", "Baseline run did not promote.")
@@ -165,11 +172,18 @@ def verify(operator, evidence):
     promoted = fetch("GET", "/v1/strategy")
     check_state(promoted, first["id"], 1, 3, False)
     require(len(shadow["evidence"]) == 12, "Promotion did not use all twelve audited fixtures.")
+    observe("promoted", {
+        "run": first["id"], "pinned_revision": first["strategy_revision"],
+        "proposals": proposals(first), "revision": promoted["revision"],
+        "min_failures": promoted["min_failures"], "audited": len(shadow["evidence"]),
+        "gain": shadow["net_recovery_gain"],
+    })
     follow = run_strategy("demo-new-revision")
     require(
         follow["strategy_revision"] == first["id"] and proposals(follow) == ["recoverable"],
         "The promoted revision did not change the next run's actual proposals.",
     )
+    observe("next_run", {"run": follow["id"], "pinned_revision": follow["strategy_revision"], "proposals": proposals(follow)})
     headers = {"Authorization": f"Bearer {operator}"}
     fetch("POST", "/v1/strategy/rollback", body={"expected_generation": 1}, expected=401)
     fetch("POST", "/v1/strategy/rollback", body={"expected_generation": 0}, headers=headers, expected=409)
@@ -180,11 +194,17 @@ def verify(operator, evidence):
         [event["action"] for event in rolled_back["events"]] == ["rollback", "promote"],
         "Expected both promotion and rollback in the audit log.",
     )
+    observe("rollback", {
+        "revision": rolled_back["revision"], "generation": rolled_back["generation"],
+        "min_failures": rolled_back["min_failures"], "frozen": rolled_back["frozen"],
+        "events": [event["action"] for event in rolled_back["events"]],
+    })
     restored = run_strategy("demo-restored-revision")
     require(
         restored["strategy_revision"] == 0 and proposals(restored) == proposals(first),
         "Rollback did not restore baseline behavior.",
     )
+    observe("restored", {"run": restored["id"], "pinned_revision": restored["strategy_revision"], "proposals": proposals(restored)})
     return {
         "status": "passed",
         "promoting_run": first["id"],
@@ -198,26 +218,14 @@ def verify(operator, evidence):
     }
 
 
-def disposable_daemon(exe, scoped_dsn, work):
-    op_secret, evidence_secret = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
-    env = {
-        key: value for key, value in os.environ.items()
-        if not key.upper().startswith(("EVOLVER_", "EVOLUTION_", "LIGHT_AGENT_", "PG"))
-    }
-    # Move the clock's daily trigger away from the test window.
-    env.update(
-        DATABASE_URL=scoped_dsn,
-        EVOLVER_RELEASE_TOKEN=op_secret,
-        EVOLVER_EVIDENCE_TOKEN=evidence_secret,
-        EVOLUTION_DAILY_AT="23:59",
-        EVOLUTION_TZ="Etc/GMT+12" if time.gmtime().tm_hour >= 23 else "UTC",
-    )
+@contextmanager
+def running_daemon(exe, work, env):
     log = work / "daemon.log"
     with log.open("wb") as stream:
         process = subprocess.Popen([str(exe)], env=env, cwd=work, stderr=stream, creationflags=CREATION_FLAGS)
         try:
             ready(process)
-            return verify(op_secret, evidence_secret)
+            yield process
         except Exception:
             if log.stat().st_size:
                 print(log.read_text(encoding="utf-8", errors="replace"), file=sys.stderr)
@@ -232,12 +240,50 @@ def disposable_daemon(exe, scoped_dsn, work):
                     process.wait()
 
 
+def disposable_daemon(exe, scoped_dsn, work, observe):
+    op_secret, evidence_secret = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+    env = {
+        key: value for key, value in os.environ.items()
+        if not key.upper().startswith(("EVOLVER_", "EVOLUTION_", "LIGHT_AGENT_", "PG"))
+    }
+    # Move the clock's daily trigger away from the test window.
+    env.update(
+        DATABASE_URL=scoped_dsn,
+        EVOLVER_RELEASE_TOKEN=op_secret,
+        EVOLVER_EVIDENCE_TOKEN=evidence_secret,
+        EVOLVER_LISTEN=f"{ADDRESS}:{PORT}",
+        EVOLUTION_DAILY_AT="23:59",
+        EVOLUTION_TZ="Etc/GMT+12" if time.gmtime().tm_hour >= 23 else "UTC",
+    )
+    with running_daemon(exe, work, env) as process:
+        observe("ready", {"pid": process.pid, "address": f"{ADDRESS}:{PORT}", "health": fetch("GET", "/health")})
+        report = verify(op_secret, evidence_secret, observe)
+    with running_daemon(exe, work, env) as process:
+        state = fetch("GET", "/v1/strategy")
+        check_state(state, 0, 2, 2, True)
+        restored = run_strategy("demo-after-restart")
+        require(proposals(restored) == report["restored_proposals"], "Restart changed the restored policy.")
+        observe("restart", {
+            "pid": process.pid, "run": restored["id"], "revision": state["revision"],
+            "generation": state["generation"], "frozen": state["frozen"], "proposals": proposals(restored),
+        })
+    report["verified_after_restart"] = True
+    return report
+
+
 def main():
+    global PORT
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--go", default="go", help="Go executable")
     parser.add_argument("--psql", default="psql", help="PostgreSQL psql executable")
+    parser.add_argument("--port", type=int, default=8085, help="Free loopback TCP port")
+    parser.add_argument("--events", type=Path, help="Write live verification events to a new JSON Lines file")
+    parser.add_argument("--step-pause", type=float, default=0, help="Pause after each event to aid live recording")
     args = parser.parse_args()
     try:
+        require(1 <= args.port <= 65535, "Port must be between 1 and 65535.")
+        require(0 <= args.step_pause <= 8, "Step pause must be between zero and eight seconds.")
+        PORT = args.port
         try:
             fetch("GET", "/health")
         except ConnectionRefusedError:
@@ -246,7 +292,18 @@ def main():
             raise RuntimeError(f"Port {PORT} is already in use.")
         namespace = "evolver_demo_" + secrets.token_hex(8)
         scoped, sql_env = database(os.environ.get("EVOLVER_TEST_DATABASE_URL", ""), namespace)
-        with tempfile.TemporaryDirectory(prefix="evolver-demo-") as directory:
+        event_stream = args.events.open("x", encoding="utf-8") if args.events else nullcontext()
+        with event_stream as events, tempfile.TemporaryDirectory(prefix="evolver-demo-") as directory:
+            started_at = time.monotonic()
+
+            def observe(stage, data):
+                if events is not None:
+                    entry = {"stage": stage, "elapsed_ms": round((time.monotonic() - started_at) * 1000), "data": data}
+                    events.write(json.dumps(entry, ensure_ascii=True, separators=(",", ":")) + "\n")
+                    events.flush()
+                if stage != "complete" and args.step_pause:
+                    time.sleep(args.step_pause)
+
             work = Path(directory).resolve()
             exe = work / ("evolver.exe" if os.name == "nt" else "evolver")
             built = subprocess.run(
@@ -256,9 +313,10 @@ def main():
             require(built.returncode == 0, f"Go daemon build failed: {built.stderr.strip()}")
             schema_command(args.psql, sql_env, f"CREATE SCHEMA {namespace}")
             try:
-                report = disposable_daemon(exe, scoped, work)
+                report = disposable_daemon(exe, scoped, work, observe)
             finally:
                 schema_command(args.psql, sql_env, f"DROP SCHEMA {namespace} CASCADE")
+            observe("complete", report)
         print(json.dumps(report, ensure_ascii=True, indent=2))
     except (RuntimeError, ValueError, OSError, http.client.HTTPException, subprocess.SubprocessError) as error:
         print(f"Strategy demo failed: {error}", file=sys.stderr)

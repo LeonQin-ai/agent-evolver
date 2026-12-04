@@ -71,7 +71,7 @@ $env:EVOLVER_TEST_DATABASE_URL = 'postgres://evolver:password@127.0.0.1:5432/evo
 go test -count=1 -run 'TestPersistentDAG/online_discovery_strategy' -v .
 ```
 
-在 8085 端口空闲且 `go`、`psql` 已在 PATH 中时，运行 `python examples/strategy_demo.py` 可启动真实 HTTP 进程并完整重复晋升、下一次候选变化和回滚。脚本自行清理临时服务和数据库 schema。
+在 8085 端口空闲且 `go`、`psql` 已在 PATH 中时，运行 `python examples/strategy_demo.py` 可启动真实 HTTP 进程并完整重复晋升、下一次候选变化、回滚及服务重启后的恢复验证。可使用 `--port` 指定另一环回端口。录制时使用 `--events demo.jsonl --step-pause 4` 将实时 API 验收结果写入新文件并留出展示时间。脚本自行清理临时服务和数据库 schema。
 
 ## 生成 C11 格式候选
 
