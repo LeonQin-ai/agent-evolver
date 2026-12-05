@@ -62,6 +62,15 @@ CREATE TABLE IF NOT EXISTS capability_channel_event (
     created_at timestamptz NOT NULL DEFAULT now()
 );
 
+ALTER TABLE capability_channel_event ADD COLUMN IF NOT EXISTS source text NOT NULL DEFAULT 'operator'
+    CHECK (source IN ('operator','automatic_daily'));
+
+CREATE TABLE IF NOT EXISTS capability_release_evidence (
+    release_id text NOT NULL REFERENCES capability_release(id),
+    trace_id text NOT NULL UNIQUE REFERENCES evolution_trace(id),
+    PRIMARY KEY (release_id, trace_id)
+);
+
 CREATE TABLE IF NOT EXISTS evolution_lesson (
     run_id bigint PRIMARY KEY REFERENCES evolution_run(id),
     category text NOT NULL,
@@ -83,6 +92,9 @@ CREATE TABLE IF NOT EXISTS evolution_research_job (
 ALTER TABLE evolution_run ADD COLUMN IF NOT EXISTS strategy_revision bigint NOT NULL DEFAULT 0;
 ALTER TABLE evolution_run ADD COLUMN IF NOT EXISTS strategy_generation bigint NOT NULL DEFAULT 0;
 ALTER TABLE evolution_trace ADD COLUMN IF NOT EXISTS trusted_evidence boolean NOT NULL DEFAULT false;
+ALTER TABLE evolution_trace ADD COLUMN IF NOT EXISTS operation text NOT NULL DEFAULT ''
+    CHECK (operation = '' OR (operation = 'file_read_retry' AND trusted_evidence
+        AND category = 'tool' AND NOT succeeded AND retry_succeeded IS NOT NULL));
 
 CREATE TABLE IF NOT EXISTS evolution_strategy (
     revision bigint PRIMARY KEY,

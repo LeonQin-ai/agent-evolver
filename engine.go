@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -19,6 +20,7 @@ type trace struct {
 	Succeeded       bool   `json:"succeeded"`
 	RetrySucceeded  *bool  `json:"retry_succeeded,omitempty"`
 	TrustedEvidence bool   `json:"trusted_evidence,omitempty"`
+	Operation       string `json:"operation,omitempty"`
 }
 
 type node struct {
@@ -72,6 +74,10 @@ func (e engine) enqueue(ctx context.Context, key string, priority int16) (int64,
 }
 
 func (e engine) step(ctx context.Context) (bool, error) {
+	return e.stepWithLocalRelease(ctx, nil)
+}
+
+func (e engine) stepWithLocalRelease(ctx context.Context, localRetry ed25519.PrivateKey) (bool, error) {
 	tx, err := e.db.Begin(ctx)
 	if err != nil {
 		return false, err
@@ -81,13 +87,14 @@ func (e engine) step(ctx context.Context) (bool, error) {
 	// All handlers are local and bounded. The run lock and task result share
 	// one transaction, so disconnects leave the task eligible for retry.
 	var id int64
+	var trigger string
 	var cutoff time.Time
 	var pin strategyPin
-	err = tx.QueryRow(ctx, `SELECT r.id,r.created_at,r.strategy_revision,r.strategy_generation,s.min_failures
+	err = tx.QueryRow(ctx, `SELECT r.id,r.trigger_key,r.created_at,r.strategy_revision,r.strategy_generation,s.min_failures
 		FROM evolution_run r JOIN evolution_strategy s ON s.revision=r.strategy_revision
         WHERE r.completed_at IS NULL AND r.cancelled_at IS NULL
         ORDER BY r.priority DESC,r.id FOR UPDATE OF r SKIP LOCKED LIMIT 1`).
-		Scan(&id, &cutoff, &pin.Revision, &pin.Generation, &pin.Threshold)
+		Scan(&id, &trigger, &cutoff, &pin.Revision, &pin.Generation, &pin.Threshold)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
@@ -114,7 +121,7 @@ func (e engine) step(ctx context.Context) (bool, error) {
 
 	var result any
 	if name == "collect" {
-		rows, err := tx.Query(ctx, `SELECT id, category, succeeded, retry_succeeded, trusted_evidence
+		rows, err := tx.Query(ctx, `SELECT id, category, succeeded, retry_succeeded, trusted_evidence, operation
             FROM evolution_trace WHERE received_at <= $1
             ORDER BY received_at DESC, id LIMIT 2000`, cutoff)
 		if err != nil {
@@ -151,10 +158,15 @@ func (e engine) step(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	_, err = tx.Exec(ctx, `UPDATE evolution_run SET completed_at=now() WHERE id=$1
+	completed, err := tx.Exec(ctx, `UPDATE evolution_run SET completed_at=now() WHERE id=$1
         AND NOT EXISTS (SELECT 1 FROM evolution_task WHERE run_id=$1 AND state='pending')`, id)
 	if err != nil {
 		return false, err
+	}
+	if localRetry != nil && completed.RowsAffected() == 1 && isDailyRetryRun(trigger) {
+		if err := activateLocalRetry(ctx, tx, id, localRetry); err != nil {
+			return false, fmt.Errorf("activate local retry for run %d: %w", id, err)
+		}
 	}
 	return true, tx.Commit(ctx)
 }

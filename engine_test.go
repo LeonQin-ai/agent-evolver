@@ -91,7 +91,7 @@ func TestPersistentDAG(t *testing.T) {
 		}
 		return body
 	}
-	overview(`"schema":1`, `"min_failures":2`, `"last_change":null`, `"latest_daily":null`, `"runtime_retry":{"active":false}`)
+	overview(`"schema":1`, `"min_failures":2`, `"last_change":null`, `"latest_daily":null`, `"runtime_retry":{"active":false,"rollout":null}`)
 	for i := 0; i < 60; i++ {
 		body := fmt.Sprintf(`{"id":"task-%d","category":"timeout","succeeded":false,"retry_succeeded":true}`, i)
 		call(http.MethodPost, "/v1/traces", "", body, 200)
@@ -225,7 +225,7 @@ func TestPersistentDAG(t *testing.T) {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			(engine{db}).work(workerCtx, time.UTC, time.Time{}, nil)
+			(engine{db}).work(workerCtx, time.UTC, time.Time{}, nil, nil)
 		}()
 		date := "daily:" + time.Now().UTC().Format(time.DateOnly)
 		var count int

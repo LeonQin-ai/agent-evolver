@@ -131,22 +131,28 @@ func (r releaseRegistry) create(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "run has no selected candidate", 409)
 		return
 	}
-	manifest, err := json.Marshal(capabilityManifest{1, id, "bounded-retry", 1, *selected.Candidate, newCapability(*selected.Candidate)})
-	if err != nil {
-		dbError(w, err)
-		return
-	}
-	hash := releaseHash(manifest)
-	err = r.db.QueryRow(ctx, `INSERT INTO capability_release(id,run_id,manifest,signature) VALUES($1,$2,$3,$4)
-        ON CONFLICT (run_id) DO NOTHING RETURNING id`, hash, id, manifest, ed25519.Sign(r.key, manifest)).Scan(&hash)
-	if errors.Is(err, pgx.ErrNoRows) {
-		err = r.db.QueryRow(ctx, "SELECT id FROM capability_release WHERE run_id=$1", id).Scan(&hash)
-	}
+	hash, err := storeCapability(ctx, r.db, r.key, id, *selected.Candidate)
 	if err != nil {
 		dbError(w, err)
 		return
 	}
 	r.respond(w, req, hash)
+}
+
+func storeCapability(ctx context.Context, q interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, key ed25519.PrivateKey, runID int64, selected evaluation) (string, error) {
+	manifest, err := json.Marshal(capabilityManifest{1, runID, "bounded-retry", 1, selected, newCapability(selected)})
+	if err != nil {
+		return "", err
+	}
+	var hash string
+	err = q.QueryRow(ctx, `INSERT INTO capability_release(id,run_id,manifest,signature) VALUES($1,$2,$3,$4)
+		ON CONFLICT (run_id) DO NOTHING RETURNING id`, releaseHash(manifest), runID, manifest, ed25519.Sign(key, manifest)).Scan(&hash)
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = q.QueryRow(ctx, "SELECT id FROM capability_release WHERE run_id=$1", runID).Scan(&hash)
+	}
+	return hash, err
 }
 
 func (r releaseRegistry) load(ctx context.Context, q interface {

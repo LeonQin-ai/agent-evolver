@@ -123,6 +123,10 @@ func run() error {
 	if evidenceToken != "" && (len(evidenceToken) < 32 || evidenceToken == operatorToken) {
 		return errors.New("EVOLVER_EVIDENCE_TOKEN must be a separate token of at least 32 bytes")
 	}
+	localRetry, err := automaticLocalRetryKey(os.Getenv("EVOLVER_AUTO_LOCAL_RETRY"), key, operatorToken, evidenceToken)
+	if err != nil {
+		return err
+	}
 	boot, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	db, err := pgxpool.New(boot, dsn)
@@ -234,7 +238,7 @@ func run() error {
 		if len(sources) != 0 {
 			refresh = func(call context.Context) error { return refreshLightAgentSources(call, e, sources) }
 		}
-		e.work(ctx, location, at, refresh)
+		e.work(ctx, location, at, refresh, localRetry)
 	}()
 	server := &http.Server{
 		Addr: listen, Handler: e.routes(key, operatorToken, extensions...),
@@ -259,7 +263,7 @@ func run() error {
 	}
 }
 
-func (e engine) work(ctx context.Context, location *time.Location, at time.Time, refresh func(context.Context) error) {
+func (e engine) work(ctx context.Context, location *time.Location, at time.Time, refresh func(context.Context) error, localRetry ed25519.PrivateKey) {
 	ticks := time.NewTicker(time.Second)
 	defer ticks.Stop()
 	var lastDate string
@@ -287,7 +291,7 @@ func (e engine) work(ctx context.Context, location *time.Location, at time.Time,
 			}
 		}
 		call, cancel := context.WithTimeout(ctx, 5*time.Second)
-		progressed, err := e.step(call)
+		progressed, err := e.stepWithLocalRelease(call, localRetry)
 		cancel()
 		if err != nil && ctx.Err() == nil {
 			log.Printf("worker: %v", err)
@@ -384,22 +388,26 @@ func (e engine) recordTrace(w http.ResponseWriter, r *http.Request, trusted bool
 		Category       string `json:"category"`
 		Succeeded      *bool  `json:"succeeded"`
 		RetrySucceeded *bool  `json:"retry_succeeded"`
+		Operation      string `json:"operation"`
 	}
 	if !decode(w, r, &body) {
 		return
 	}
 	if !identifier.MatchString(body.ID) || !identifier.MatchString(body.Category) ||
-		body.Succeeded == nil || (*body.Succeeded && body.RetrySucceeded != nil) {
+		body.Succeeded == nil || (*body.Succeeded && body.RetrySucceeded != nil) ||
+		(body.Operation != "" && (!trusted || body.Operation != fileReadRetryOperation ||
+			body.Category != "tool" || body.RetrySucceeded == nil)) {
 		http.Error(w, "invalid trace", http.StatusBadRequest)
 		return
 	}
 	var id string
-	err := e.db.QueryRow(r.Context(), `INSERT INTO evolution_trace(id,category,succeeded,retry_succeeded,trusted_evidence)
-        VALUES ($1,$2,$3,$4,$5) ON CONFLICT (id) DO UPDATE
+	err := e.db.QueryRow(r.Context(), `INSERT INTO evolution_trace(id,category,succeeded,retry_succeeded,trusted_evidence,operation)
+        VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (id) DO UPDATE
 		  SET trusted_evidence=evolution_trace.trusted_evidence OR EXCLUDED.trusted_evidence
         WHERE evolution_trace.category=EXCLUDED.category AND evolution_trace.succeeded=EXCLUDED.succeeded
+          AND evolution_trace.operation=EXCLUDED.operation
           AND evolution_trace.retry_succeeded IS NOT DISTINCT FROM EXCLUDED.retry_succeeded RETURNING id`,
-		body.ID, body.Category, *body.Succeeded, body.RetrySucceeded, trusted).Scan(&id)
+		body.ID, body.Category, *body.Succeeded, body.RetrySucceeded, trusted, body.Operation).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		http.Error(w, "trace ID already has different evidence", http.StatusConflict)
 		return

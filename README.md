@@ -99,6 +99,28 @@ go test -count=1 -run 'TestPersistentDAG/online_discovery_strategy' -v .
 
 ## 在 Light Agent 桌面查看进化
 
+桌面同机部署时，Light Agent 后端在 `127.0.0.1:18300` 提供聊天和任务，Evolver 在 `127.0.0.1:8085` 采集轨迹、按日程评估，并把结果存入 PostgreSQL。Windows 桌面壳随应用启动本地后端。Evolver 和 PostgreSQL 需要在评估时运行。
+
+先在 Evolver 仓库启动控制面。使用已创建的 PostgreSQL 库替换连接字符串。
+
+```powershell
+$env:DATABASE_URL = 'postgres://evolver:password@127.0.0.1:5432/evolver?sslmode=disable'
+$env:LIGHT_AGENT_URL = 'http://127.0.0.1:18300'
+$env:LIGHT_AGENT_SOURCE = 'desktop-local'
+$env:EVOLUTION_TZ = 'Asia/Shanghai'
+$env:EVOLUTION_DAILY_AT = '03:00'
+$env:EVOLVER_DAILY_RECORD_DIR = (New-Item -ItemType Directory -Force ./daily-records).FullName
+go build -o agent-evolver.exe .
+.\agent-evolver.exe
+```
+
+再用另一个 PowerShell 打开从接入分支构建或打包的 Light Agent。在 Light Agent 安装目录执行下列命令，启动后可从「进化记录」确认连接。服务健康可通过 `Invoke-RestMethod http://127.0.0.1:8085/health` 查看。
+
+```powershell
+$env:LIGHT_AGENT_EVOLVER_STATUS_URL = 'http://127.0.0.1:8085'
+.\light-agent-desktop.exe
+```
+
 更新 Light Agent 和 Evolver 后，设置 `LIGHT_AGENT_EVOLVER_STATUS_URL=http://127.0.0.1:8085` 并重启 Light Agent 的本地后端。使用本地桌面启动器时，可先退出旧桌面和旧后端，再从设置了该环境变量的会话打开桌面。已设置 `LIGHT_AGENT_EVOLVER_RETRY_URL` 时，桌面状态默认使用它。单独配置状态地址只开启查看。
 
 从桌面侧栏打开「进化记录」，可查看当前发现策略、最近一次每日评估和最近一次策略切换。发现阈值决定同类失败积累到几次后才进入改进评估。冻结和回退也会显示在记录中。历史回放与单条任务中实际恢复的文件读取有各自的说明。
@@ -106,6 +128,14 @@ go test -count=1 -run 'TestPersistentDAG/online_discovery_strategy' -v .
 桌面通过 Light Agent 本地后端访问 Evolver 的 `GET /v1/evolution/overview`。这个只读摘要提供版本、时间、阶段进度和汇总计数，省略任务内容、模型响应、轨迹 ID 和操作员令牌。默认只连接本机 Evolver，部署时由网络边界控制控制面访问。
 
 在有 WebView2 的 Windows 桌面上，可用 `examples/desktop_daily_demo.py` 启动隔离的 Light Agent 桌面和 Evolver，验证从初始版本到每日自动切换。使用测试 PostgreSQL、已构建的两个二进制以及 Zig 0.14.1，运行脚本的 `--help` 可查看参数。示例使用本地测试规划器和受控文件任务，独立保存运行数据。
+
+### 每日自动启用文件读取恢复
+
+在 Evolver 启动环境同时设置 `EVOLVER_AUTO_LOCAL_RETRY=1`、`EVOLVER_RELEASE_SEED`、`EVOLVER_RELEASE_TOKEN` 和独立的 `EVOLVER_EVIDENCE_TOKEN`，并给 Light Agent 本地后端设置 `LIGHT_AGENT_EVOLVER_RETRY_URL=http://127.0.0.1:8085`。可信回放服务应测量同一临时读取故障在基线和最多一次重试下的成对结果，然后通过 `POST /v1/evidence/traces` 提交 `category:"tool"`、`operation:"file_read_retry"`、`succeeded:false` 和实测的 `retry_succeeded`。每日评估使用独立保留集，至少需要 4 个样本且全部恢复。
+
+本地发布通道首次通过评估时会签名并启用该能力。桌面会显示生效来源和样本数，实际因这项能力恢复的文件读取会在对应回答下方留下记录。运行进度里也会保存 `local_retry_release` 事件。操作员可用现有回退接口停用这项能力。关闭自动启用开关会停止自动发布，现有活动发布可通过回退接口停用。
+
+在具备 WebView2 的 Windows 上，`examples/desktop_retry_demo.py` 可用隔离的数据库 schema、桌面配置和工作区复现自动发布。它使用真实 Windows 字节锁测量基线失败和同一文件句柄重试恢复，等待 Go 的每日调度签名启用能力，再比较启用前后的实际任务。使用 `--interactive` 可以在原生桌面窗口手动发送脚本提示的两条消息。运行 `--help` 查看测试数据库和二进制参数。
 
 ## 生成 C11 格式候选
 

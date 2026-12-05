@@ -3,7 +3,9 @@ package main
 import (
 	"crypto/ed25519"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -57,8 +59,17 @@ type evolutionOverview struct {
 	LastChange   json.RawMessage `json:"last_change"`
 	LatestDaily  json.RawMessage `json:"latest_daily"`
 	RuntimeRetry struct {
-		Active bool `json:"active"`
+		Active  bool                 `json:"active"`
+		Rollout *runtimeRetryRollout `json:"rollout"`
 	} `json:"runtime_retry"`
+}
+
+type runtimeRetryRollout struct {
+	Source    string    `json:"source"`
+	At        time.Time `json:"at"`
+	RunID     int64     `json:"run_id"`
+	Observed  int       `json:"observed"`
+	Recovered int       `json:"recovered"`
 }
 
 func (e engine) evolutionOverview(key ed25519.PrivateKey) http.HandlerFunc {
@@ -85,6 +96,19 @@ func (e engine) evolutionOverview(key ed25519.PrivateKey) http.HandlerFunc {
 				return
 			}
 			out.RuntimeRetry.Active = manifest.allowsBoundedRetry("tool")
+			if out.RuntimeRetry.Active {
+				rollout := &runtimeRetryRollout{Observed: manifest.Evaluation.Observed, Recovered: manifest.Evaluation.Recovered}
+				err = tx.QueryRow(ctx, `SELECT ev.source, ev.created_at, r.run_id
+					FROM capability_channel_event ev JOIN capability_release r ON r.id=ev.next_release
+					WHERE ev.action='activate' AND ev.next_release=$1 ORDER BY ev.id DESC LIMIT 1`, *releaseID).
+					Scan(&rollout.Source, &rollout.At, &rollout.RunID)
+				if err == nil {
+					out.RuntimeRetry.Rollout = rollout
+				} else if !errors.Is(err, pgx.ErrNoRows) {
+					dbError(w, err)
+					return
+				}
+			}
 		}
 		if err := tx.Commit(ctx); err != nil {
 			dbError(w, err)

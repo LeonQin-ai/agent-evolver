@@ -40,6 +40,7 @@ func recordRunProgress(
 	case "automatic":
 		valid = (stage == "research_plan" || stage == "experiment") && attempt > 0 &&
 			(event == "started" || event == "completed" || event == "failed")
+		valid = valid || (stage == "local_retry_release" && event == "completed" && attempt == 1)
 	}
 	if runID <= 0 || !valid {
 		return errors.New("invalid evolution progress milestone")
