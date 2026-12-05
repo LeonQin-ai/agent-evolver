@@ -105,6 +105,8 @@ go test -count=1 -run 'TestPersistentDAG/online_discovery_strategy' -v .
 
 桌面通过 Light Agent 本地后端访问 Evolver 的 `GET /v1/evolution/overview`。这个只读摘要提供版本、时间、阶段进度和汇总计数，省略任务内容、模型响应、轨迹 ID 和操作员令牌。默认只连接本机 Evolver，部署时由网络边界控制控制面访问。
 
+在有 WebView2 的 Windows 桌面上，可用 `examples/desktop_daily_demo.py` 启动隔离的 Light Agent 桌面和 Evolver，验证从初始版本到每日自动切换。使用测试 PostgreSQL、已构建的两个二进制以及 Zig 0.14.1，运行脚本的 `--help` 可查看参数。示例使用本地测试规划器和受控文件任务，独立保存运行数据。
+
 ## 生成 C11 格式候选
 
 需要 Git 和 `clang-format`。在可信的本地 Light Agent 仓库上运行以下命令，会以当前提交为基线，在临时 Git worktree 生成补丁和检查结果。
