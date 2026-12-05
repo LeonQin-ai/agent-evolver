@@ -1,9 +1,12 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"net/http"
+
+	"github.com/jackc/pgx/v5"
 )
 
 type discoveryResult struct {
@@ -86,6 +89,22 @@ type retryRequest struct {
 	PriorRetries        *int   `json:"prior_retries"`
 }
 
+func (r releaseRegistry) loadCapability(ctx context.Context, q interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, id string) (capabilityManifest, error) {
+	var manifest capabilityManifest
+	release, err := r.load(ctx, q, id)
+	if err != nil {
+		return manifest, err
+	}
+	err = json.Unmarshal(release.Manifest, &manifest)
+	return manifest, err
+}
+
+func (m capabilityManifest) allowsBoundedRetry(category string) bool {
+	return m.Kind == "bounded-retry" && m.MaxRetries == 1 && m.Evaluation.Category == category
+}
+
 func (r releaseRegistry) decideRetry(w http.ResponseWriter, req *http.Request) {
 	var input retryRequest
 	if !decode(w, req, &input) {
@@ -104,18 +123,12 @@ func (r releaseRegistry) decideRetry(w http.ResponseWriter, req *http.Request) {
 	}
 	allowed := false
 	if active.Valid {
-		release, err := r.load(ctx, r.db, active.String)
+		manifest, err := r.loadCapability(ctx, r.db, active.String)
 		if err != nil {
 			dbError(w, err)
 			return
 		}
-		var manifest capabilityManifest
-		if err := json.Unmarshal(release.Manifest, &manifest); err != nil {
-			dbError(w, err)
-			return
-		}
-		allowed = manifest.Kind == "bounded-retry" && manifest.MaxRetries == 1 &&
-			manifest.Evaluation.Category == input.Category && *input.IdempotencyVerified && *input.PriorRetries == 0
+		allowed = manifest.allowsBoundedRetry(input.Category) && *input.IdempotencyVerified && *input.PriorRetries == 0
 	}
 	writeJSON(w, http.StatusOK, struct {
 		Allowed   bool    `json:"retry_allowed"`

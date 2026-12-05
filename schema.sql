@@ -38,6 +38,7 @@ CREATE INDEX IF NOT EXISTS evolution_trace_received ON evolution_trace(received_
 CREATE INDEX IF NOT EXISTS evolution_run_pending ON evolution_run(id) WHERE completed_at IS NULL;
 CREATE INDEX IF NOT EXISTS evolution_run_ready ON evolution_run(priority DESC, id)
     WHERE completed_at IS NULL AND cancelled_at IS NULL;
+CREATE INDEX IF NOT EXISTS evolution_run_daily ON evolution_run(id DESC) WHERE trigger_key LIKE 'daily:%';
 
 CREATE TABLE IF NOT EXISTS capability_release (
     id text PRIMARY KEY,

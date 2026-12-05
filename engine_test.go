@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -77,6 +76,22 @@ func TestPersistentDAG(t *testing.T) {
 		}
 		return res
 	}
+	overview := func(wanted ...string) string {
+		t.Helper()
+		response := httptest.NewRecorder()
+		(engine{db}).routes(privateKey, operatorToken).ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/v1/evolution/overview", nil))
+		body := response.Body.String()
+		if response.Code != http.StatusOK || response.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("desktop overview returned %d: %s", response.Code, body)
+		}
+		for _, field := range wanted {
+			if !strings.Contains(body, field) {
+				t.Fatalf("desktop overview lacks %q: %s", field, body)
+			}
+		}
+		return body
+	}
+	overview(`"schema":1`, `"min_failures":2`, `"last_change":null`, `"latest_daily":null`, `"runtime_retry":{"active":false}`)
 	for i := 0; i < 60; i++ {
 		body := fmt.Sprintf(`{"id":"task-%d","category":"timeout","succeeded":false,"retry_succeeded":true}`, i)
 		call(http.MethodPost, "/v1/traces", "", body, 200)
@@ -255,14 +270,23 @@ func TestPersistentDAG(t *testing.T) {
 		seed("train-good", "recoverable", 5, true, strategyTraining)
 		seed("train-bad", "unrecoverable", 2, false, strategyTraining)
 		seed("audit-bad", "unrecoverable", 12, false, strategyAudit)
-		promote := call(http.MethodPost, "/v1/runs", "strategy-promote", "", 202).Header().Get("Location")
+		revision, err := (engine{db}).start(ctx, "daily:2026-12-31")
+		if err != nil {
+			t.Fatal(err)
+		}
+		promote := fmt.Sprintf("/v1/runs/%d", revision)
+		overview(`"state":"pending"`, `"stages_completed":0`, `"date":"2026-12-31"`)
 		stale := call(http.MethodPost, "/v1/runs", "strategy-stale", "", 202).Header().Get("Location")
 		for range 2 * len(workflow) {
 			advance()
 		}
-		revision, err := strconv.ParseInt(strings.TrimPrefix(promote, "/v1/runs/"), 10, 64)
-		if err != nil {
-			t.Fatal(err)
+		public := overview(`"outcome":"promoted"`, `"action":"promote"`, `"trigger":"daily"`, `"from_min_failures":2`,
+			`"to_min_failures":3`, `"audit_samples":12`, `"net_recovery_gain":12`, `"lost_recoveries":0`, `"stages_completed":10`,
+			`"category":"timeout"`)
+		for _, private := range []string{"audit-bad-", "train-good-", "strategy-stale", operatorToken, "source_traces", "dependencies"} {
+			if strings.Contains(public, private) {
+				t.Fatalf("desktop summary exposed %q", private)
+			}
 		}
 		type activeStrategy struct {
 			strategyPin
@@ -308,10 +332,12 @@ func TestPersistentDAG(t *testing.T) {
 		}
 		call(http.MethodPost, "/v1/strategy/rollback", "", `{"expected_generation":0}`, 409)
 		call(http.MethodPost, "/v1/strategy/rollback", "", `{"expected_generation":1}`, 200)
+		overview(`"action":"rollback"`, `"trigger":"manual"`, `"from_min_failures":3`, `"to_min_failures":2`, `"frozen":true`)
 		if state := current(); state.Revision != 0 || state.Threshold != 2 || !state.Frozen {
 			t.Fatalf("rollback did not restore and freeze the prior revision: %+v", state)
 		}
 		call(http.MethodPost, "/v1/strategy/resume", "", `{"expected_generation":2}`, 200)
+		overview(`"action":"resume"`, `"frozen":false`)
 		again := call(http.MethodPost, "/v1/runs", "strategy-reuse", "", 202).Header().Get("Location")
 		for range len(workflow) {
 			advance()

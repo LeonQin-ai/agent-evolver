@@ -97,6 +97,14 @@ go test -count=1 -run 'TestPersistentDAG/online_discovery_strategy' -v .
 
 在 8085 端口空闲且 `go`、`psql` 已在 PATH 中时，运行 `python examples/strategy_demo.py` 可启动真实 HTTP 进程并完整重复晋升、下一次候选变化、回滚及服务重启后的恢复验证。可使用 `--port` 指定另一环回端口。录制时使用 `--events demo.jsonl --step-pause 4` 将实时 API 验收结果写入新文件并留出展示时间。脚本自行清理临时服务和数据库 schema。
 
+## 在 Light Agent 桌面查看进化
+
+更新 Light Agent 和 Evolver 后，设置 `LIGHT_AGENT_EVOLVER_STATUS_URL=http://127.0.0.1:8085` 并重启 Light Agent 的本地后端。使用本地桌面启动器时，可先退出旧桌面和旧后端，再从设置了该环境变量的会话打开桌面。已设置 `LIGHT_AGENT_EVOLVER_RETRY_URL` 时，桌面状态默认使用它。单独配置状态地址只开启查看。
+
+从桌面侧栏打开「进化记录」，可查看当前发现策略、最近一次每日评估和最近一次策略切换。发现阈值决定同类失败积累到几次后才进入改进评估。冻结和回退也会显示在记录中。历史回放与单条任务中实际恢复的文件读取有各自的说明。
+
+桌面通过 Light Agent 本地后端访问 Evolver 的 `GET /v1/evolution/overview`。这个只读摘要提供版本、时间、阶段进度和汇总计数，省略任务内容、模型响应、轨迹 ID 和操作员令牌。默认只连接本机 Evolver，部署时由网络边界控制控制面访问。
+
 ## 生成 C11 格式候选
 
 需要 Git 和 `clang-format`。在可信的本地 Light Agent 仓库上运行以下命令，会以当前提交为基线，在临时 Git worktree 生成补丁和检查结果。

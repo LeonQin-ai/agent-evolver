@@ -318,6 +318,7 @@ func (e engine) routes(key ed25519.PrivateKey, operatorToken string, extensions 
 	mux.HandleFunc("GET /v1/runs/{id}", e.status)
 	mux.HandleFunc("GET /v1/lessons", e.lessons)
 	mux.HandleFunc("GET /v1/strategy", e.strategyStatus)
+	mux.HandleFunc("GET /v1/evolution/overview", e.evolutionOverview(key))
 	if operatorToken != "" {
 		mux.HandleFunc("POST /v1/events", authorizedOperator(operatorToken, e.event))
 		mux.HandleFunc("POST /v1/runs/{id}/cancel", authorizedOperator(operatorToken, e.cancel))
