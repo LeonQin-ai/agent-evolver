@@ -53,12 +53,14 @@ DAG 采集运行创建前收到的最近 2,000 条轨迹，诊断重复失败，
 
 运营端可携带发布操作员令牌读取 `GET /v1/runs/{id}/progress`。记录来源是 PostgreSQL 中实际发生的运行、任务和实验状态变更。支持用 `after` 游标分页补读，可选 `since` 采用 RFC3339 格式。记录中只有阶段、状态和时间等进度字段。
 
+将 `EVOLVER_DAILY_RECORD_DIR` 指向支持硬链接的已存在绝对目录，可自动保存每天完成的运行记录。异步研究随后有进展时会留下新的快照。文件按内容区分，重启后可补录，既有文件不会被覆盖。为目录设置适合运营记录的访问权限。
+
 在本地测试数据库中，下面的命令会用 Light Agent 的正常聊天 API 运行文件任务，根据真实文件工具结果形成回放证据，等待下一次日程到时并观看自动晋升。默认使用本地可控规划器。可用 `--model-config` 选择明确配置的模型。
 
 ```powershell
 $env:EVOLVER_TEST_DATABASE_URL = 'postgres://postgres@127.0.0.1:5432/postgres?sslmode=disable'
 go build -o agent-evolver.exe .
-python examples/daily_usage_demo.py --evolver ./agent-evolver.exe --light-agent ../light-agent/backend/build/light-agent.exe
+python examples/daily_usage_demo.py --evolver ./agent-evolver.exe --light-agent ../light-agent/backend/build/light-agent.exe --archive-dir ./daily-demo-records
 ```
 
 ### 写入 Memory OS

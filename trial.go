@@ -97,7 +97,7 @@ func isTrustPath(name string) bool {
 	name = strings.ToLower(name)
 	switch name {
 	case "main.go", "release.go", "source_release.go", "approval.go", "trial.go", "experiment.go", "remote_sandbox.go",
-		"research.go", "code.go", "capability.go", "strategy.go", "run_progress.go":
+		"research.go", "code.go", "capability.go", "strategy.go", "run_progress.go", "daily_archive.go":
 		return true
 	}
 	return strings.HasPrefix(name, "sandbox/") || strings.HasPrefix(name, "deployment/") ||

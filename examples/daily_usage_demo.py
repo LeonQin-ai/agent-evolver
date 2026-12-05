@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import socket
 import subprocess
 import tempfile
 import time
@@ -131,6 +132,23 @@ def show_results(run):
             "audited": len(reviewed["evidence"]), "selected": actual}
 
 
+def wait_archive(directory, run):
+    deadline = time.monotonic() + 40
+    while time.monotonic() < deadline:
+        for path in directory.glob("daily-*.json"):
+            record = json.loads(path.read_text(encoding="utf-8"))
+            metadata = record["run"]
+            if (metadata["id"] == run["id"] and metadata["trigger"] == "daily"
+                    and metadata["daily_date"] == run["trigger"].removeprefix("daily:")):
+                control.require(metadata["state"] == "completed" and any(
+                    event["scope"] == "run" and event["event"] == "completed" for event in record["events"]
+                ), "Recorded daily run lacks a completed milestone.")
+                say("ARCHIVE", f"Automatically wrote the day's timeline to {path.name}.")
+                return path.name
+        time.sleep(0.25)
+    raise RuntimeError("Timed out waiting for the automatic daily recording.")
+
+
 def start_demo(args, work, dsn):
     workspace, state_dir = work / "workspace", work / "light-agent-state"
     workspace.mkdir()
@@ -155,7 +173,13 @@ def start_demo(args, work, dsn):
                    EVOLUTION_DAILY_AT=schedule.strftime("%H:%M"), LIGHT_AGENT_URL=light.base_url,
                    LIGHT_AGENT_SOURCE="daily-usage-demo", EVOLVER_RELEASE_TOKEN=operator,
                    EVOLVER_EVIDENCE_TOKEN=token)
+        if args.archive_dir:
+            env["EVOLVER_DAILY_RECORD_DIR"] = str(args.archive_dir)
         with control.running_daemon(args.evolver, work, env):
+            # The disposable daemon must prove that it owns the per-run
+            # credential before any fixture reaches this port.
+            control.fetch("POST", "/v1/evidence/traces", body={},
+                          headers={"Authorization": f"Bearer {token}"}, expected=400)
             say("SCHEDULER", f"Daily schedule: {schedule.astimezone().strftime('%H:%M:%S %Z')}; real wall clock.")
             ask(light, "today.txt")
             if args.require_paged_history:
@@ -166,8 +190,11 @@ def start_demo(args, work, dsn):
             collect_pairs(light, workspace, token)
             ask(light, "tomorrow.txt")
             say("WAIT", "Waiting for the clock; the demo does not call POST /v1/runs.")
-            report = show_results(wait_daily(date, operator))
+            run = wait_daily(date, operator)
+            report = show_results(run)
             ask(light, "today.txt")
+            if args.archive_dir:
+                report["daily_archive"] = wait_archive(args.archive_dir, run)
             say("PASS", "User activity, live collection, scheduled execution and automatic promotion verified.")
             if args.report:
                 args.report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
@@ -184,6 +211,7 @@ def main():
     parser.add_argument("--psql", default="psql")
     parser.add_argument("--port", type=int, default=18085)
     parser.add_argument("--report", type=Path)
+    parser.add_argument("--archive-dir", type=Path, help="New directory for automatic daily timeline files")
     parser.add_argument("--linger", type=float, default=0)
     args = parser.parse_args()
     for key in ("light_agent", "evolver", "model_config"):
@@ -192,8 +220,13 @@ def main():
             setattr(args, key, value.resolve(strict=True))
     control.require(1 <= args.port <= 65535 and 0 <= args.linger <= 10, "Invalid port or linger.")
     control.PORT = args.port
+    with socket.socket() as listener:
+        listener.bind((control.ADDRESS, args.port))
     namespace = "evolver_daily_demo_" + secrets.token_hex(6)
     dsn, sql_env = control.database(os.environ.get("EVOLVER_TEST_DATABASE_URL", ""), namespace)
+    if args.archive_dir:
+        args.archive_dir = args.archive_dir.resolve()
+        args.archive_dir.mkdir(mode=0o700)
     with tempfile.TemporaryDirectory(prefix="evolver-daily-") as directory:
         control.schema_command(args.psql, sql_env, f"CREATE SCHEMA {namespace}")
         try:

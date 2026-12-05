@@ -142,6 +142,10 @@ func run() error {
 	}
 
 	e := engine{db}
+	archive, err := newDailyArchive(e, os.Getenv("EVOLVER_DAILY_RECORD_DIR"))
+	if err != nil {
+		return err
+	}
 	var workers sync.WaitGroup
 	var extensions []func(*http.ServeMux)
 	if evidenceToken != "" {
@@ -195,6 +199,13 @@ func run() error {
 		go func() {
 			defer workers.Done()
 			automatic.work(ctx)
+		}()
+	}
+	if archive != nil {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			archive.work(ctx)
 		}()
 	}
 	for _, source := range sources {
