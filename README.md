@@ -240,3 +240,5 @@ python -B -m unittest discover -s evaluation -v
 ```
 
 Go 集成测试使用 PostgreSQL 和本地测试服务验证调度、Memory OS 投递、能力发布、候选实验协议、独立审批、验签、策略晋升和灰度回滚。Rust、Linux guest 和真实平台验证见各模块说明。外部研究服务、正式 Guest 镜像、实际平台遥测和在线 Light Agent 由部署环境提供。
+
+GitHub Actions 的 `Go supply chain` 作业在 Linux 上独立构建并逐字节比较四个 Go 程序，核对二进制内的提交号，并归档 SHA-256、SPDX SBOM 和 `govulncheck` 报告。扫描发现可达漏洞时作业失败，报告仍可下载。

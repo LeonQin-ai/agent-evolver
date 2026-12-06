@@ -1,0 +1,76 @@
+name: Go supply chain
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-binaries:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CGO_ENABLED: '0'
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.26.x'
+          check-latest: true
+          cache: false
+      - name: Rebuild and verify Go binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          reports="$RUNNER_TEMP/supply-chain"
+          binaries="$RUNNER_TEMP/binaries"
+          first_cache="$RUNNER_TEMP/first-go-cache"
+          second_cache="$RUNNER_TEMP/second-go-cache"
+          mkdir -p "$reports" "$binaries" "$RUNNER_TEMP/rebuilt"
+          revision=$(git rev-parse HEAD)
+          go mod verify
+          printf 'Commit %s\n' "$revision" > "$reports/build.txt"
+          go version >> "$reports/build.txt"
+          targets=(agent-evolver evolver-origin evolver-provider evolver-traffic)
+          packages=(. ./deployment/cmd/evolver-origin ./deployment/cmd/evolver-provider ./deployment/cmd/evolver-traffic)
+          for index in "${!targets[@]}"; do
+            name=${targets[$index]}
+            package=${packages[$index]}
+            GOCACHE="$first_cache" go build -mod=readonly -trimpath -buildvcs=true -o "$binaries/$name" "$package"
+            GOCACHE="$second_cache" go build -mod=readonly -trimpath -buildvcs=true -o "$RUNNER_TEMP/rebuilt/$name" "$package"
+            cmp "$binaries/$name" "$RUNNER_TEMP/rebuilt/$name"
+            info=$(go version -m "$binaries/$name")
+            grep -Fxq $'\tbuild\tvcs.revision='"$revision" <<< "$info"
+            grep -Fxq $'\tbuild\tvcs.modified=false' <<< "$info"
+            printf '%s\n' "$info" >> "$reports/build.txt"
+          done
+          ( cd "$binaries" && sha256sum "${targets[@]}" ) > "$reports/SHA256SUMS"
+      - name: Generate Linux Go binary SBOM
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          path: ${{ runner.temp }}/binaries
+          format: spdx-json
+          output-file: ${{ runner.temp }}/supply-chain/linux-amd64.spdx.json
+          syft-version: v1.57.2
+          upload-artifact: false
+          upload-release-assets: false
+      - name: Check Go vulnerability reachability
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/supply-chain"
+          export GOBIN="$RUNNER_TEMP/scan-tools"
+          go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
+          "$GOBIN/govulncheck" ./... | tee "$RUNNER_TEMP/supply-chain/govulncheck.txt"
+      - name: Upload verification reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: go-supply-chain-linux-amd64
+          path: ${{ runner.temp }}/supply-chain/
+          if-no-files-found: error
