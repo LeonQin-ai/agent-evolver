@@ -8,7 +8,7 @@ Agent Evolver 是独立于 Light Agent 和 Super Agent Platform 的进化控制�
 
 预览版安装在独立的 `%LOCALAPPDATA%\LightAgentEvolver` 目录，数据保存在 `%LOCALAPPDATA%\LightAgentEvolverData`。它可与原版 Light Agent 一起安装。后端、Evolver 和数据库使用 `127.0.0.1:18431`、`:18432`、`:18433`。桌面关闭后本地服务退出，下次启动会检查当天的计划。卸载保留数据目录。自动发布文件读取能力仍需要可信回放证据和[自动启用配置](#每日自动启用文件读取恢复)。
 
-此预览安装程序未做 Authenticode 签名。需要 Windows x64、Microsoft Edge WebView2 Runtime 和 Microsoft Visual C++ v14 x64 Runtime。可核对同目录 `.sha256` 后再运行。
+此预览安装程序未做 Authenticode 签名。需要 Windows x64、Microsoft Edge WebView2 Runtime 和 Microsoft Visual C++ v14 x64 Runtime。可核对同目录 `.sha256` 后再运行。如果系统禁用了 Windows 短文件名且 PostgreSQL 提示路径不兼容，可选择英文安装目录并将 `LIGHT_AGENT_EVOLVER_DATA_DIR` 指向当前用户拥有的英文绝对路径。
 
 重新生成安装包时，准备相邻的 Light Agent 接入分支工作区，以及 Go、Python（含 Pillow）和 Inno Setup 6.3+。构建脚本会校验构建用 PostgreSQL 二进制和中文语言文件的 SHA‑256。产物写入 `dist/windows`。
 

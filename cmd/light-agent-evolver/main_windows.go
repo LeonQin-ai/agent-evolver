@@ -67,8 +67,15 @@ func launch() error {
 	logPath := log.Name()
 	fmt.Fprintf(log, "\n[%s] Light Agent Evolver\n", time.Now().Format(time.RFC3339))
 
-	pg := filepath.Join(app, "postgres", "bin")
-	pgdata := filepath.Join(data, "postgres")
+	pg, err := postgresPath(filepath.Join(app, "postgres", "bin"))
+	if err != nil {
+		return err
+	}
+	pgRoot, err := postgresPath(data)
+	if err != nil {
+		return err
+	}
+	pgdata := filepath.Join(pgRoot, "postgres")
 	password, err := databasePassword(data)
 	if err != nil {
 		return fmt.Errorf("无法读取本地数据库凭据。\n%w", err)
@@ -133,6 +140,41 @@ func dataDirectory() (string, error) {
 		}
 	}
 	return filepath.Clean(data), nil
+}
+
+func asciiPath(path string) bool {
+	for _, ch := range path {
+		if ch > 127 {
+			return false
+		}
+	}
+	return true
+}
+
+// The Windows PostgreSQL distribution passes installation paths through its
+// locale while initializing UTF-8 databases. Use an ASCII alias only for its
+// subprocess arguments, leaving the actual install and user paths intact.
+func postgresPath(path string) (string, error) {
+	if asciiPath(path) {
+		return path, nil
+	}
+	input, err := syscall.UTF16PtrFromString(path)
+	if err != nil {
+		return "", err
+	}
+	shortPath := syscall.NewLazyDLL("kernel32.dll").NewProc("GetShortPathNameW")
+	size, _, _ := shortPath.Call(uintptr(unsafe.Pointer(input)), 0, 0)
+	if size > 0 && size < 32768 {
+		output := make([]uint16, size)
+		used, _, _ := shortPath.Call(uintptr(unsafe.Pointer(input)), uintptr(unsafe.Pointer(&output[0])), size)
+		if used > 0 && used < size {
+			alias := syscall.UTF16ToString(output)
+			if asciiPath(alias) {
+				return alias, nil
+			}
+		}
+	}
+	return "", fmt.Errorf("PostgreSQL 无法使用此路径。请使用英文路径安装，或将 LIGHT_AGENT_EVOLVER_DATA_DIR 设置为英文绝对路径。\n%s", path)
 }
 
 func databasePassword(data string) (string, error) {
