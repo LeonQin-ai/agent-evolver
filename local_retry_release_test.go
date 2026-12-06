@@ -134,12 +134,46 @@ func TestAutomaticLocalRetryRelease(t *testing.T) {
 	if body := call(http.MethodPost, "/v1/capabilities/retry-eligibility", "", decision, 200); !strings.Contains(string(body), `"retry_allowed":true`) {
 		t.Fatalf("daily capability did not affect runtime: %s", body)
 	}
-	call(http.MethodPost, "/v1/releases/rollback", operator, fmt.Sprintf(`{"expected":%q}`, signed.ID), 200)
-	run("daily:2026-11-29", key)
+	seed := func(prefix, path, token string, recovery bool) {
+		t.Helper()
+		for n, count := 0, 0; count < 4; n++ {
+			id := fmt.Sprintf("%s-%d", prefix, n)
+			if !holdout(id) {
+				continue
+			}
+			body := fmt.Sprintf(`{"id":%q,"category":"tool","succeeded":false,"retry_succeeded":%t}`, id, recovery)
+			if path != "/v1/traces" {
+				body = strings.TrimSuffix(body, "}") + `,"operation":"file_read_retry"}`
+			}
+			call(http.MethodPost, path, token, body, 200)
+			count++
+		}
+	}
+	seed("healthy", "/v1/evidence/traces", evidence, true)
+	seed("untrusted-negative", "/v1/traces", "", false)
+	retained := run("daily:2026-11-29", key)
+	state(true)
+	progress = call(http.MethodGet, fmt.Sprintf("/v1/runs/%d/progress", retained), operator, "", 200)
+	if !strings.Contains(string(progress), `"stage":"local_retry_review"`) {
+		t.Fatalf("healthy review milestone missing: %s", progress)
+	}
+	run("daily:2026-11-30", key)
+	state(true)
+	seed("regression", "/v1/evidence/traces", evidence, false)
+	rolledBack := run("daily:2026-12-01", key)
+	progress = call(http.MethodGet, fmt.Sprintf("/v1/runs/%d/progress", rolledBack), operator, "", 200)
+	if !strings.Contains(string(progress), `"stage":"local_retry_rollback"`) {
+		t.Fatalf("automatic rollback milestone missing: %s", progress)
+	}
+	var reviewCount int
+	if err := db.QueryRow(ctx, "SELECT count(*) FROM capability_health_review").Scan(&reviewCount); err != nil || reviewCount != 2 {
+		t.Fatalf("evidence was reviewed more than once: %d %v", reviewCount, err)
+	}
+	run("daily:2026-12-02", key)
 	if status := state(false); status.RuntimeRetry.Rollout != nil {
 		t.Fatalf("inactive capability still projected: %+v", status.RuntimeRetry.Rollout)
 	}
 	if body := call(http.MethodPost, "/v1/capabilities/retry-eligibility", "", decision, 200); !strings.Contains(string(body), `"retry_allowed":false`) {
-		t.Fatalf("rollback did not take effect on next decision: %s", body)
+		t.Fatalf("automatic rollback did not take effect on next decision: %s", body)
 	}
 }

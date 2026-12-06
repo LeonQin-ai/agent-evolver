@@ -117,7 +117,7 @@ func TestIntegratedSignedCanaryAndRollback(t *testing.T) {
 	path := fmt.Sprintf("/v1/deployments/%d", created.ID)
 	step := func() rollout {
 		t.Helper()
-		if _, err := db.Exec(ctx, "UPDATE evolver_deployment SET next_probe_at=now() WHERE id=$1", created.ID); err != nil {
+		if _, err := db.Exec(ctx, "UPDATE evolver_deployment SET next_probe_at=$2 WHERE id=$1", created.ID, controller.clock().Add(-time.Second)); err != nil {
 			t.Fatal(err)
 		}
 		if err := controller.step(ctx); err != nil {

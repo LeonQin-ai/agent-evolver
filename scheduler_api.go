@@ -45,10 +45,10 @@ func (e engine) cancel(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	var changed int64
-	err = e.db.QueryRow(req.Context(), `UPDATE evolution_run SET cancelled_at=COALESCE(cancelled_at,now())
-        WHERE id=$1 AND completed_at IS NULL RETURNING id`, id).Scan(&changed)
+	err = e.db.QueryRow(req.Context(), `UPDATE evolution_run SET cancelled_at=COALESCE(cancelled_at,clock_timestamp())
+        WHERE id=$1 AND completed_at IS NULL AND failed_at IS NULL RETURNING id`, id).Scan(&changed)
 	if errors.Is(err, pgx.ErrNoRows) {
-		http.Error(w, "run not found or already completed", http.StatusConflict)
+		http.Error(w, "run not found or already finished", http.StatusConflict)
 		return
 	}
 	if err != nil {
@@ -61,7 +61,7 @@ func (e engine) cancel(w http.ResponseWriter, req *http.Request) {
 func (e engine) runs(w http.ResponseWriter, req *http.Request) {
 	var report []byte
 	err := e.db.QueryRow(req.Context(), `SELECT COALESCE(jsonb_agg(to_jsonb(r) ORDER BY r.id DESC),'[]'::jsonb)
-        FROM (SELECT id,trigger_key AS trigger,priority,created_at,completed_at,cancelled_at
+        FROM (SELECT id,trigger_key AS trigger,priority,created_at,completed_at,cancelled_at,failed_at
               FROM evolution_run ORDER BY id DESC LIMIT 100) r`).Scan(&report)
 	if err != nil {
 		dbError(w, err)

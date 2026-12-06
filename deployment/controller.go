@@ -33,51 +33,74 @@ const (
 )
 
 type rollout struct {
-	ID         int64      `json:"id"`
-	Candidate  string     `json:"candidate"`
-	Baseline   string     `json:"baseline"`
-	Phase      phase      `json:"phase"`
-	Target     phase      `json:"target"`
-	Version    int64      `json:"version"`
-	Current    bool       `json:"current"`
-	Gate       string     `json:"gate"`
-	Misses     int        `json:"health_misses"`
-	PhaseSince time.Time  `json:"phase_since"`
-	CheckedAt  *time.Time `json:"checked_at"`
-	NextProbe  time.Time  `json:"next_probe_at"`
+	ID                 int64      `json:"id"`
+	Candidate          string     `json:"candidate"`
+	Baseline           string     `json:"baseline"`
+	Phase              phase      `json:"phase"`
+	Target             phase      `json:"target"`
+	Version            int64      `json:"version"`
+	Current            bool       `json:"current"`
+	Gate               string     `json:"gate"`
+	Misses             int        `json:"health_misses"`
+	PhaseSince         time.Time  `json:"phase_since"`
+	CheckedAt          *time.Time `json:"checked_at"`
+	NextProbe          time.Time  `json:"next_probe_at"`
+	AutoPromote        bool       `json:"auto_promote"`
+	ShadowDwellSeconds int64      `json:"shadow_dwell_seconds,omitempty"`
+	CanaryDwellSeconds int64      `json:"canary_dwell_seconds,omitempty"`
 }
 
-const columns = "id, candidate, baseline, phase, target, version, current, gate, misses, phase_since, checked_at, next_probe_at"
+const columns = "id, candidate, baseline, phase, target, version, current, gate, misses, phase_since, checked_at, next_probe_at, shadow_dwell_seconds, canary_dwell_seconds"
 
 func readRollout(row pgx.Row) (rollout, error) {
 	var out rollout
 	err := row.Scan(&out.ID, &out.Candidate, &out.Baseline, &out.Phase, &out.Target, &out.Version, &out.Current,
-		&out.Gate, &out.Misses, &out.PhaseSince, &out.CheckedAt, &out.NextProbe)
+		&out.Gate, &out.Misses, &out.PhaseSince, &out.CheckedAt, &out.NextProbe, &out.ShadowDwellSeconds, &out.CanaryDwellSeconds)
+	out.AutoPromote = out.ShadowDwellSeconds > 0 && out.CanaryDwellSeconds > 0
 	return out, err
+}
+
+// AutomaticPromotion enables explicit enrollment for automatic shadow and canary advancement.
+// The configured dwell times are copied into the deployment at creation.
+type AutomaticPromotion struct {
+	ShadowDwell time.Duration
+	CanaryDwell time.Duration
 }
 
 // Controller persists each operation before requesting a deployment change.
 type Controller struct {
-	db       *pgxpool.Pool
-	platform platformClient
-	verify   func(context.Context, string) error
-	operator [32]byte
-	clock    func() time.Time
+	db        *pgxpool.Pool
+	platform  platformClient
+	verify    func(context.Context, string) error
+	operator  [32]byte
+	clock     func() time.Time
+	automatic AutomaticPromotion
 }
 
 // New validates the config for a single platform-managed release channel.
-func New(db *pgxpool.Pool, baseURL, platformToken, operatorToken string, verify func(context.Context, string) error) (*Controller, error) {
+func New(db *pgxpool.Pool, baseURL, platformToken, operatorToken string, verify func(context.Context, string) error, promotion ...AutomaticPromotion) (*Controller, error) {
 	if db == nil || verify == nil || len(operatorToken) < 32 {
 		return nil, errors.New("deployment requires PostgreSQL, release verification and a release operator token")
 	}
 	if db.Config().MaxConns < 2 {
 		return nil, errors.New("deployment requires a pool with at least two database connections")
 	}
+	var automatic AutomaticPromotion
+	if len(promotion) > 1 {
+		return nil, errors.New("only one automatic promotion policy is supported")
+	}
+	if len(promotion) == 1 {
+		automatic = promotion[0]
+		if automatic.ShadowDwell <= 0 || automatic.CanaryDwell <= 0 ||
+			automatic.ShadowDwell%time.Second != 0 || automatic.CanaryDwell%time.Second != 0 {
+			return nil, errors.New("automatic promotion requires positive whole-second shadow and canary dwell times")
+		}
+	}
 	platform, err := newPlatform(baseURL, platformToken)
 	if err != nil {
 		return nil, err
 	}
-	return &Controller{db, platform, verify, tokenHash("Bearer " + operatorToken), time.Now}, nil
+	return &Controller{db: db, platform: platform, verify: verify, operator: tokenHash("Bearer " + operatorToken), clock: time.Now, automatic: automatic}, nil
 }
 
 // Init creates rollout state and its audit tables.
@@ -196,6 +219,26 @@ func classify(h health, rec rollout, now time.Time) (string, string) {
 	return "healthy", ""
 }
 
+func (c *Controller) automaticTarget(rec rollout, observed, now time.Time) phase {
+	if c.automatic.ShadowDwell == 0 || !rec.AutoPromote {
+		return rec.Target
+	}
+	var dwell int64
+	var target phase
+	switch rec.Phase {
+	case shadow:
+		dwell, target = rec.ShadowDwellSeconds, canary
+	case canary:
+		dwell, target = rec.CanaryDwellSeconds, stable
+	default:
+		return rec.Target
+	}
+	if int64(now.Sub(rec.PhaseSince)/time.Second) < dwell || int64(observed.Sub(rec.PhaseSince)/time.Second) < dwell {
+		return rec.Target
+	}
+	return target
+}
+
 func (c *Controller) probe(ctx context.Context, tx pgx.Tx, rec rollout) error {
 	reading, readErr := c.platform.health(ctx, rec)
 	now := c.clock()
@@ -215,6 +258,14 @@ func (c *Controller) probe(ctx context.Context, tx pgx.Tx, rec rollout) error {
 		next = now
 		if err := audit(ctx, tx, rec.ID, version, "automatic_rollback", reason); err != nil {
 			return err
+		}
+	} else if gate == "healthy" {
+		target = c.automaticTarget(rec, reading.ObservedAt, now)
+		if target != rec.Target {
+			version, next = rec.Version+1, now
+			if err := audit(ctx, tx, rec.ID, version, "automatic_advance", string(target)); err != nil {
+				return err
+			}
 		}
 	}
 	_, err := tx.Exec(ctx, `UPDATE evolver_deployment SET gate=$2,misses=$3,checked_at=$4,

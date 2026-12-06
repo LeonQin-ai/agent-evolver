@@ -117,6 +117,16 @@ func TestReviewedPlanProducesOnlyPinnedEdits(t *testing.T) {
 func TestMain(m *testing.M) {
 	if len(os.Args) == 6 && os.Args[1] == "run" && os.Args[2] == "--config" &&
 		filepath.Base(os.Args[3]) == "evolver-test-fixture.json" && os.Args[4] == "--input" {
+		counter, err := os.OpenFile(filepath.Join(filepath.Dir(os.Args[3]), "sandbox-invocations"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		if _, err := counter.WriteString("1\n"); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		_ = counter.Close()
 		if err := fixtureMeasurements(os.Args[5], os.Stdout); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
@@ -175,6 +185,9 @@ func testTrialPipeline(t *testing.T, ctx context.Context, config trialConfig, pl
 	dir := t.TempDir()
 	config.ArchivePaths = []string{"example.c"}
 	config.SandboxBinary, config.SandboxConfig = binary, filepath.Join(dir, "evolver-test-fixture.json")
+	if err := os.WriteFile(config.SandboxConfig, []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	config.SandboxInputDir, config.PythonBinary = dir, python
 	config.Evaluator, err = filepath.Abs("evaluation/evaluate.py")
 	if err != nil {
@@ -191,6 +204,21 @@ func testTrialPipeline(t *testing.T, ctx context.Context, config trialConfig, pl
 	report, err := config.runExperiment(ctx, plan, experiment)
 	if err != nil || report.Selected == nil || *report.Selected != "example" {
 		t.Fatalf("experiment: %+v %v", report, err)
+	}
+	measurement := filepath.Join(experiment, "candidate-01", "sandbox.json")
+	if err := os.Remove(measurement); err != nil {
+		t.Fatal(err)
+	}
+	resumed, err := config.runCheckpointedExperiment(ctx, plan, experiment, true)
+	if err != nil || resumed.Selected == nil || *resumed.Selected != *report.Selected {
+		t.Fatalf("resume did not restore the original comparison: %+v %v", resumed, err)
+	}
+	if _, err := os.Stat(measurement); err != nil {
+		t.Fatalf("committed measurement was not restored: %v", err)
+	}
+	invocations, err := os.ReadFile(filepath.Join(dir, "sandbox-invocations"))
+	if err != nil || string(invocations) != "1\n1\n" {
+		t.Fatalf("verified baseline/candidate were rerun: %q %v", invocations, err)
 	}
 	_, key, err := ed25519.GenerateKey(nil)
 	if err != nil {
@@ -225,6 +253,12 @@ func testTrialPipeline(t *testing.T, ctx context.Context, config trialConfig, pl
 	var result strings.Builder
 	if err := runPublishCommand(ctx, args, &result); err != nil || !strings.Contains(result.String(), "candidate_release") {
 		t.Fatalf("publish: %s %v", result.String(), err)
+	}
+	if err := os.WriteFile(filepath.Join(experiment, "baseline.tar"), []byte("changed"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := config.runCheckpointedExperiment(ctx, plan, experiment, true); err == nil {
+		t.Fatal("resumed with an altered baseline artifact")
 	}
 }
 

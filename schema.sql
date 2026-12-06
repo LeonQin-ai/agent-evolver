@@ -7,6 +7,7 @@ CREATE TABLE IF NOT EXISTS evolution_run (
 
 ALTER TABLE evolution_run ADD COLUMN IF NOT EXISTS priority smallint NOT NULL DEFAULT 0;
 ALTER TABLE evolution_run ADD COLUMN IF NOT EXISTS cancelled_at timestamptz;
+ALTER TABLE evolution_run ADD COLUMN IF NOT EXISTS failed_at timestamptz;
 
 CREATE TABLE IF NOT EXISTS evolution_trace (
     id text PRIMARY KEY,
@@ -33,6 +34,19 @@ CREATE TABLE IF NOT EXISTS evolution_task (
     PRIMARY KEY (run_id, name),
     CHECK ((state = 'completed') = (result IS NOT NULL AND completed_at IS NOT NULL))
 );
+
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='evolution_task'::regclass
+        AND conname='evolution_task_state_v2_check') THEN
+        ALTER TABLE evolution_task DROP CONSTRAINT IF EXISTS evolution_task_state_check;
+        ALTER TABLE evolution_task ADD CONSTRAINT evolution_task_state_v2_check
+            CHECK (state IN ('pending','completed','failed'));
+    END IF;
+END $$;
+ALTER TABLE evolution_task ADD COLUMN IF NOT EXISTS attempts int NOT NULL DEFAULT 0 CHECK (attempts >= 0);
+ALTER TABLE evolution_task ADD COLUMN IF NOT EXISTS retry_at timestamptz NOT NULL DEFAULT 'epoch';
+ALTER TABLE evolution_task ADD COLUMN IF NOT EXISTS max_attempts int NOT NULL DEFAULT 3 CHECK (max_attempts BETWEEN 1 AND 8);
+ALTER TABLE evolution_task ADD COLUMN IF NOT EXISTS timeout_ms int NOT NULL DEFAULT 5000 CHECK (timeout_ms BETWEEN 250 AND 10000);
 
 CREATE INDEX IF NOT EXISTS evolution_trace_received ON evolution_trace(received_at DESC, id);
 CREATE INDEX IF NOT EXISTS evolution_run_pending ON evolution_run(id) WHERE completed_at IS NULL;
@@ -64,6 +78,7 @@ CREATE TABLE IF NOT EXISTS capability_channel_event (
 
 ALTER TABLE capability_channel_event ADD COLUMN IF NOT EXISTS source text NOT NULL DEFAULT 'operator'
     CHECK (source IN ('operator','automatic_daily'));
+ALTER TABLE capability_channel_event ADD COLUMN IF NOT EXISTS reason text;
 
 CREATE TABLE IF NOT EXISTS capability_release_evidence (
     release_id text NOT NULL REFERENCES capability_release(id),
@@ -71,11 +86,34 @@ CREATE TABLE IF NOT EXISTS capability_release_evidence (
     PRIMARY KEY (release_id, trace_id)
 );
 
+CREATE TABLE IF NOT EXISTS capability_health_review (
+    run_id bigint PRIMARY KEY REFERENCES evolution_run(id),
+    release_id text NOT NULL REFERENCES capability_release(id),
+    observed int NOT NULL CHECK (observed >= 4),
+    recovered int NOT NULL CHECK (recovered BETWEEN 0 AND observed),
+    action text NOT NULL CHECK (action IN ('retain','rollback')),
+    reviewed_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+
+CREATE TABLE IF NOT EXISTS capability_health_evidence (
+    trace_id text PRIMARY KEY REFERENCES evolution_trace(id),
+    run_id bigint NOT NULL REFERENCES capability_health_review(run_id)
+);
+
 CREATE TABLE IF NOT EXISTS evolution_lesson (
     run_id bigint PRIMARY KEY REFERENCES evolution_run(id),
     category text NOT NULL,
     lesson jsonb NOT NULL
 );
+
+-- Legacy lessons remain available for operator review but are not verified
+-- automatically, even if an evidence identity was authenticated later on.
+ALTER TABLE evolution_lesson ADD COLUMN IF NOT EXISTS proof_version smallint NOT NULL DEFAULT 0
+    CHECK (proof_version IN (0,1));
+ALTER TABLE evolution_lesson ADD COLUMN IF NOT EXISTS revoked_at timestamptz;
+ALTER TABLE evolution_lesson ADD COLUMN IF NOT EXISTS revoke_reason text;
+UPDATE evolution_task SET dependencies=dependencies || ARRAY['collect']
+    WHERE name='learn' AND state='pending' AND NOT 'collect'=ANY(dependencies);
 
 CREATE TABLE IF NOT EXISTS evolution_research_job (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -89,9 +127,12 @@ CREATE TABLE IF NOT EXISTS evolution_research_job (
     error text
 );
 
+ALTER TABLE evolution_research_job ADD COLUMN IF NOT EXISTS performance_signal jsonb;
+
 ALTER TABLE evolution_run ADD COLUMN IF NOT EXISTS strategy_revision bigint NOT NULL DEFAULT 0;
 ALTER TABLE evolution_run ADD COLUMN IF NOT EXISTS strategy_generation bigint NOT NULL DEFAULT 0;
 ALTER TABLE evolution_trace ADD COLUMN IF NOT EXISTS trusted_evidence boolean NOT NULL DEFAULT false;
+ALTER TABLE evolution_trace ADD COLUMN IF NOT EXISTS metrics jsonb;
 ALTER TABLE evolution_trace ADD COLUMN IF NOT EXISTS operation text NOT NULL DEFAULT ''
     CHECK (operation = '' OR (operation = 'file_read_retry' AND trusted_evidence
         AND category = 'tool' AND NOT succeeded AND retry_succeeded IS NOT NULL));
@@ -140,6 +181,16 @@ CREATE TABLE IF NOT EXISTS evolution_lesson_delivery (
 
 ALTER TABLE evolution_lesson_delivery ADD COLUMN IF NOT EXISTS record_id text;
 
+CREATE TABLE IF NOT EXISTS evolution_lesson_revocation (
+    destination text NOT NULL,
+    run_id bigint NOT NULL REFERENCES evolution_lesson(run_id),
+    attempts integer NOT NULL CHECK (attempts > 0),
+    next_attempt timestamptz NOT NULL,
+    delivered_at timestamptz,
+    last_status integer NOT NULL,
+    PRIMARY KEY (destination,run_id)
+);
+
 CREATE TABLE IF NOT EXISTS evolution_progress_event (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     run_id bigint NOT NULL REFERENCES evolution_run(id) ON DELETE CASCADE,
@@ -152,16 +203,22 @@ CREATE TABLE IF NOT EXISTS evolution_progress_event (
 
 CREATE INDEX IF NOT EXISTS evolution_progress_event_run ON evolution_progress_event(run_id, id);
 
-CREATE OR REPLACE FUNCTION record_evolution_progress_event(
-    p_run_id bigint, p_scope text, p_stage text, p_event text, p_attempt integer
+CREATE OR REPLACE FUNCTION record_evolution_progress_event_at(
+    p_run_id bigint, p_scope text, p_stage text, p_event text, p_attempt integer, p_at timestamptz
 ) RETURNS void LANGUAGE plpgsql AS $$
 BEGIN
     -- Allocate the cursor only after taking the run's transaction lock so
     -- concurrent commits cannot make an earlier cursor visible too late.
     PERFORM pg_advisory_xact_lock(hashtextextended('evolver.run-progress/' || p_run_id, 0));
-    INSERT INTO evolution_progress_event(run_id, scope, stage, event, attempt)
-    VALUES (p_run_id, p_scope, p_stage, p_event, p_attempt);
+    INSERT INTO evolution_progress_event(run_id, scope, stage, event, attempt, occurred_at)
+    VALUES (p_run_id, p_scope, p_stage, p_event, p_attempt, COALESCE(p_at, clock_timestamp()));
 END;
+$$;
+
+CREATE OR REPLACE FUNCTION record_evolution_progress_event(
+    p_run_id bigint, p_scope text, p_stage text, p_event text, p_attempt integer
+) RETURNS void LANGUAGE sql AS $$
+    SELECT record_evolution_progress_event_at(p_run_id, p_scope, p_stage, p_event, p_attempt, NULL);
 $$;
 
 CREATE OR REPLACE FUNCTION capture_evolution_progress_event()
@@ -174,6 +231,8 @@ BEGIN
             PERFORM record_evolution_progress_event(NEW.id, 'run', 'run', 'completed', NULL);
         ELSIF OLD.cancelled_at IS NULL AND NEW.cancelled_at IS NOT NULL THEN
             PERFORM record_evolution_progress_event(NEW.id, 'run', 'run', 'cancelled', NULL);
+        ELSIF OLD.failed_at IS NULL AND NEW.failed_at IS NOT NULL THEN
+            PERFORM record_evolution_progress_event(NEW.id, 'run', 'run', 'failed', NULL);
         END IF;
     ELSIF TG_TABLE_NAME = 'evolution_task' THEN
         IF OLD.state <> 'completed' AND NEW.state = 'completed' THEN
@@ -196,7 +255,7 @@ $$;
 
 DROP TRIGGER IF EXISTS evolution_run_progress_event ON evolution_run;
 CREATE TRIGGER evolution_run_progress_event
-    AFTER INSERT OR UPDATE OF completed_at, cancelled_at ON evolution_run
+    AFTER INSERT OR UPDATE OF completed_at, cancelled_at, failed_at ON evolution_run
     FOR EACH ROW EXECUTE FUNCTION capture_evolution_progress_event();
 
 DROP TRIGGER IF EXISTS evolution_task_progress_event ON evolution_task;

@@ -20,6 +20,10 @@ THRESHOLDS = {
     "max_p95_latency_increase_bps": 100 * BPS,
     "max_mean_tokens_increase_bps": 100 * BPS,
 }
+VALUE_MODEL = (
+    "suite_repetitions", "success_value", "latency_ms_cost", "cpu_ms_cost",
+    "token_cost", "sandbox_ms_cost",
+)
 MEASUREMENTS = (
     "latency_ms",
     "tokens",
@@ -73,11 +77,18 @@ def version(value, context):
 
 
 def validate_suite(suite):
-    fields(suite, ("schema", "cases", "policy"), "suite")
+    has_value_model = type(suite) is dict and "value_model" in suite
+    fields(suite, ("schema", "cases", "policy", "value_model") if has_value_model else ("schema", "cases", "policy"), "suite")
     version(suite["schema"], "suite")
     policy = fields(suite["policy"], THRESHOLDS, "suite policy")
     for name, maximum in THRESHOLDS.items():
         bounded_int(policy[name], maximum, f"suite policy {name}")
+    if has_value_model:
+        value_model = fields(suite["value_model"], VALUE_MODEL, "value model")
+        for name in VALUE_MODEL:
+            bounded_int(value_model[name], 1_000_000, f"value model {name}")
+        if not value_model["suite_repetitions"] or not value_model["sandbox_ms_cost"]:
+            raise EvidenceError("value model requires positive suite_repetitions and sandbox_ms_cost")
     if type(suite["cases"]) is not list or not 3 <= len(suite["cases"]) <= 10_000:
         raise EvidenceError("suite cases must contain 3..10000 entries")
     cases = {}
@@ -197,13 +208,31 @@ def evidence_rows(outcomes):
     return [outcomes[case_id] for case_id in sorted(outcomes)]
 
 
+def evolution_gain(policy, baseline, outcomes, sandbox_ms):
+    deltas = {name: sum(row[name] for row in outcomes.values()) - sum(row[name] for row in baseline.values())
+              for name in ("success", "latency_ms", "tokens", "cpu_ms")}
+    per_suite = (deltas["success"] * policy["success_value"] - deltas["latency_ms"] * policy["latency_ms_cost"]
+                 - deltas["tokens"] * policy["token_cost"] - deltas["cpu_ms"] * policy["cpu_ms_cost"])
+    upfront = sandbox_ms * policy["sandbox_ms_cost"]
+    repetitions = policy["suite_repetitions"]
+    return {"scope": "benchmark_projection", "suite_repetitions": repetitions,
+            "paired_deltas": deltas, "gain_per_suite": per_suite, "sandbox_duration_ms": sandbox_ms,
+            "experiment_cost": upfront, "projected_net_gain": per_suite * repetitions - upfront}
+
+
 def evaluate(suite, samples):
     cases = validate_suite(suite)
     suite_hash = digest(suite)
-    fields(samples, ("schema", "suite_sha256", "baseline", "candidates"), "samples")
+    sample_fields = ("schema", "suite_sha256", "baseline", "candidates")
+    has_duration = type(samples) is dict and "sandbox_duration_ms" in samples
+    fields(samples, (*sample_fields, "sandbox_duration_ms") if has_duration else sample_fields, "samples")
     version(samples["schema"], "samples")
     if samples["suite_sha256"] != suite_hash:
         raise EvidenceError("samples suite_sha256 does not match the trusted suite")
+    if has_duration:
+        bounded_int(samples["sandbox_duration_ms"], MAX_MEASUREMENT, "sandbox duration")
+    if "value_model" in suite and not has_duration:
+        raise EvidenceError("value model requires a measured sandbox duration")
     baseline_data = fields(samples["baseline"], ("artifact_sha256", "cases"), "baseline")
     baseline_hash = match(baseline_data["artifact_sha256"], SHA256, "baseline artifact digest")
     baseline = load_outcomes(baseline_data["cases"], cases, "baseline")
@@ -270,6 +299,8 @@ def evaluate(suite, samples):
             "gates": gates,
             "cases": evidence_rows(outcomes),
         }
+        if "value_model" in suite:
+            candidates[name]["evolution_net_gain"] = evolution_gain(suite["value_model"], baseline, outcomes, samples["sandbox_duration_ms"])
         if not reasons:
             vectors[name] = vector
 

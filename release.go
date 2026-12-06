@@ -76,9 +76,22 @@ func (r releaseRegistry) register(mux *http.ServeMux, token string) {
 	mux.HandleFunc("GET /v1/releases/{id}", r.read)
 	mux.HandleFunc("GET /v1/releases/active", r.active)
 	mux.HandleFunc("GET /v1/releases/events", operator(r.events))
+	mux.HandleFunc("GET /v1/releases/health", operator(r.healthReviews))
 	mux.HandleFunc("POST /v1/releases/activate", operator(r.switchChannel(false)))
 	mux.HandleFunc("POST /v1/releases/rollback", operator(r.switchChannel(true)))
 	mux.HandleFunc("POST /v1/capabilities/retry-eligibility", r.decideRetry)
+}
+
+func (r releaseRegistry) healthReviews(w http.ResponseWriter, req *http.Request) {
+	var data []byte
+	err := r.db.QueryRow(req.Context(), `SELECT COALESCE(jsonb_agg(to_jsonb(x) ORDER BY x.run_id DESC),'[]'::jsonb)
+		FROM (SELECT run_id,release_id,observed,recovered,action,reviewed_at
+		FROM capability_health_review ORDER BY run_id DESC LIMIT 100) x`).Scan(&data)
+	if err != nil {
+		dbError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, json.RawMessage(data))
 }
 
 func (r releaseRegistry) events(w http.ResponseWriter, req *http.Request) {
@@ -111,9 +124,11 @@ func (r releaseRegistry) create(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	ctx := req.Context()
-	var data []byte
-	err = r.db.QueryRow(ctx, `SELECT t.result FROM evolution_task t JOIN evolution_run r ON r.id=t.run_id
-        WHERE t.run_id=$1 AND t.name='select' AND r.completed_at IS NOT NULL`, id).Scan(&data)
+	var data, snapshot []byte
+	err = r.db.QueryRow(ctx, `SELECT t.result,c.result FROM evolution_task t
+		JOIN evolution_task c ON c.run_id=t.run_id AND c.name='collect'
+		JOIN evolution_run r ON r.id=t.run_id
+		WHERE t.run_id=$1 AND t.name='select' AND r.completed_at IS NOT NULL`, id).Scan(&data, &snapshot)
 	if errors.Is(err, pgx.ErrNoRows) {
 		http.Error(w, "completed run required", 409)
 		return
@@ -129,6 +144,16 @@ func (r releaseRegistry) create(w http.ResponseWriter, req *http.Request) {
 	}
 	if selected.Candidate == nil {
 		http.Error(w, "run has no selected candidate", 409)
+		return
+	}
+	var evidence []trace
+	if err := json.Unmarshal(snapshot, &evidence); err != nil {
+		dbError(w, err)
+		return
+	}
+	observed, _ := replayEvaluation(evidence, selected.Candidate.Category)
+	if !observed.qualified() || observed != *selected.Candidate {
+		http.Error(w, "candidate lacks authenticated holdout evidence", http.StatusConflict)
 		return
 	}
 	hash, err := storeCapability(ctx, r.db, r.key, id, *selected.Candidate)

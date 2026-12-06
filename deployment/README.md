@@ -8,7 +8,7 @@
 
 | 方法与路径 | 请求体 | 操作 |
 | --- | --- | --- |
-| `POST /v1/deployments` | `{"candidate":"<sha256>","baseline":"<sha256>"}` | 验证两份制品并请求影子部署 |
+| `POST /v1/deployments` | `{"candidate":"<sha256>","baseline":"<sha256>"}` | 验证两份制品并请求影子部署。可选 `auto_promote` |
 | `GET /v1/deployments/{id}` | | 查看实际阶段、目标阶段、状态版本和健康检查结果 |
 | `POST /v1/deployments/{id}/advance` | `{"expected_version":2}` | 通过健康检查后，请求进入下一阶段 |
 | `POST /v1/deployments/{id}/rollback` | `{"expected_version":4}` | 恢复回退版本 |
@@ -58,9 +58,15 @@
 
 至少需要 20 个样本、错误率不超过 1%，且候选 p95 延迟不超过基线的 125%，操作员才可推进阶段。候选未就绪、已观测指标触发阈值、连续三次探针不可用，或影子和灰度阶段十分钟内未积累足够样本时，控制器请求自动回滚。状态变更、调用重试及自动回滚原因都会记录到审计表。
 
+### 自动晋级
+
+默认由操作员请求晋级。启用自动晋级时，同时给 Evolver 设置 `EVOLVER_AUTO_SHADOW_DWELL` 和 `EVOLVER_AUTO_CANARY_DWELL`。两个值均使用正的整秒 Go 时长，例如 `2m` 和 `5m`。操作员在创建部署时另行提交 `"auto_promote":true`。两个时长与部署一起持久化，重启服务或改变默认配置不会缩短已创建部署的等待时间。
+
+控制器在当前阶段的停留时间和本阶段的健康观测均达到该时长后，使用同一套就绪、错误率、延迟和样本量门槛请求下一阶段。影子只能晋级至灰度，灰度只能晋级至稳定。自动请求以 `automatic_advance` 写入审计日志，并通过现有的签名复验、操作 ID 和平台确认应用。自动回滚仍优先。停用这两个环境变量后暂停产生新的自动晋级请求，已经提交的请求继续按原有回执协议处理。操作员仍可按现有健康门槛发起晋级或回退。
+
 ## 验证
 
-设置 `EVOLVER_TEST_DATABASE_URL` 并运行 `go test -v ./deployment`。集成测试使用 PostgreSQL 和测试 HTTP 服务，覆盖授权、阶段校验、响应丢失后重试、健康门槛、自动回滚、签名校验和审计。
+设置 `EVOLVER_TEST_DATABASE_URL` 并运行 `go test -v ./deployment`。集成测试使用 PostgreSQL 和测试 HTTP 服务，覆盖授权、阶段校验、响应丢失后重试、自动晋级停留时长、健康门槛、自动回滚、签名校验和审计。
 
 ## 启动独立平台桥接服务
 

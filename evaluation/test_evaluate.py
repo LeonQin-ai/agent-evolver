@@ -110,6 +110,18 @@ class EvaluationTest(unittest.TestCase):
         self.assertIsNone(report["selected"])
         self.assertIn("no_measurable_improvement", report["candidates"][0]["reasons"])
 
+    def test_net_gain_reports_assumptions_and_measured_experiment_cost(self):
+        self.suite["value_model"] = dict(suite_repetitions=10, success_value=30, latency_ms_cost=0,
+                                         cpu_ms_cost=1, token_cost=2, sandbox_ms_cost=1)
+        self.samples["suite_sha256"] = digest(self.suite)
+        with self.assertRaisesRegex(EvidenceError, "measured sandbox duration"):
+            evaluate(self.suite, self.samples)
+        self.samples["sandbox_duration_ms"] = 40
+        self.samples["candidates"][0]["cases"][0]["tokens"] -= 1
+        gain = evaluate(self.suite, self.samples)["candidates"][0]["evolution_net_gain"]
+        self.assertEqual(gain["paired_deltas"], dict(success=1, latency_ms=0, tokens=-1, cpu_ms=0))
+        self.assertEqual(gain["projected_net_gain"], 280)
+
     def test_invalid_or_mismatched_evidence_fails_closed(self):
         mutations = {
             "digest": lambda value: value.update(suite_sha256="0" * 64),

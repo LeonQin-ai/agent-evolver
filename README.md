@@ -27,6 +27,8 @@ go run .
 
 默认在 `127.0.0.1:8085` 提供本地 HTTP API。默认每天北京时间 03:00 创建一次进化任务，启动晚于当天计划时间时会补建当天任务。可通过 `EVOLUTION_TZ` 和 `EVOLUTION_DAILY_AT` 修改。数据库保证同一日的自动任务只创建一次。重启后继续执行未完成节点。
 
+`EVOLUTION_DAG_WORKERS` 默认 `2`，可设为 `1` 至 `8`。依赖满足的节点可以并行执行，事务锁负责去重。节点保存执行次数和重试时间，默认最多执行三次，数据库语句受节点超时控制。达到尝试上限后记录失败并释放后续任务的执行资源。每日归档涵盖完成、失败和取消的轮次。
+
 控制面、Light Agent 原生接入及流量组件可在 Windows、Linux 和 macOS 运行。Firecracker 执行节点使用 Linux x86_64 和 KVM。Windows、macOS 以及其他 Linux 控制面可通过 HTTPS 连接同一个实验节点；配置及 CI 验收见 [三端接入说明](sandbox/README.md)。
 
 ## 手动跑一次
@@ -61,6 +63,10 @@ DAG 采集运行创建前收到的最近 2,000 条轨迹，诊断重复失败，
 ]
 ```
 
+新版本兼容原有分页游标并使用轨迹 V2，以不透明任务和节点标识关联工具结果、流程节点、耗时及模型报告的 token 用量。整体任务成功时也保留其中的工具失败。操作员可读取 `GET /v1/observations` 查看阶段样本数、p50/p95/p99 和已测量的 token 汇总。可用 `since` 请求最近 30 天内的一段时间。
+
+Super Agent Platform 提供单租户、只读的 [终态任务采集桥](https://github.com/LeonQin-ai/super-agent-bot-plantform/blob/feat/agent-evolver-telemetry/docs/evolver-bridge.md)。其普通摘要可参与趋势识别，回放验证继续使用独立证据入口。
+
 ### 每日运行与过程记录
 
 到达每日调度时间时，控制面先尝试补采一次 Light Agent 轨迹，再创建 `daily:YYYY-MM-DD` 运行。暂时无法采集时，当天的流程继续使用已有证据。
@@ -80,6 +86,8 @@ python examples/daily_usage_demo.py --evolver ./agent-evolver.exe --light-agent 
 ### 写入 Memory OS
 
 在 Light Agent 进程设置 `COA_EVOLVER_LESSON_TOKEN`，并在 Evolver 设置同一密钥作为 `LIGHT_AGENT_LESSON_TOKEN`。该凭据独立于普通 Light Agent API 凭据。可用 `LIGHT_AGENT_LESSON_URL` 单独指定记忆服务地址，默认使用 `LIGHT_AGENT_URL`。Evolver 从已验证的经验记录发送结构化回放证据，Light Agent 按来源和运行 ID 将其持久化为语义记忆。确认和重试状态可通过操作员接口 `GET /v1/lessons/delivery` 查看。若为同一接收端重新初始化数据库并重新使用运行 ID，应同时更新接收端的来源命名空间。 [Light Agent 记忆接入说明](https://github.com/LeonQin-ai/light-agent/blob/feat/agent-evolver-integration/backend/docs/evolver-memory.md)
+
+只有在运行快照中经独立凭据认证的留出样本能支持验证经验或新签发的手动能力。升级前缺少认证证明的经验保留审计记录并停止投递。新版接收端会撤销已投递的旧经验，也支持通过操作员接口 `POST /v1/lessons/{id}/revoke` 撤销指定经验，原因可用 `invalid_evidence`、`superseded` 或 `operator_review`。`GET /v1/lessons/revocations` 查看撤销回执和重试。
 
 ## 本地发布和回滚
 
@@ -149,6 +157,8 @@ $env:LIGHT_AGENT_EVOLVER_STATUS_URL = 'http://127.0.0.1:8085'
 
 本地发布通道首次通过评估时会签名并启用该能力。桌面会显示生效来源和样本数，实际因这项能力恢复的文件读取会在对应回答下方留下记录。运行进度里也会保存 `local_retry_release` 事件。操作员可用现有回退接口停用这项能力。关闭自动启用开关会停止自动发布，现有活动发布可通过回退接口停用。
 
+自动启用后的每日复核只使用启用之后的新认证留出样本。至少四个样本才能作出结论，恢复率降到一半或以下会自动回退并归档。已评估样本不会再次参与健康门槛。操作员可通过 `GET /v1/releases/health` 核对证据汇总。
+
 在具备 WebView2 的 Windows 上，`examples/desktop_retry_demo.py` 可用隔离的数据库 schema、桌面配置和工作区复现自动发布。它使用真实 Windows 字节锁测量基线失败和同一文件句柄重试恢复，等待 Go 的每日调度签名启用能力，再比较启用前后的实际任务。使用 `--interactive` 可以在原生桌面窗口手动发送脚本提示的两条消息。运行 `--help` 查看测试数据库和二进制参数。
 
 ## 生成 C11 格式候选
@@ -203,6 +213,10 @@ agent-evolver experiment -config trial.json -plan plan.json -out trial-result
 实验保留基线、候选归档、补丁、执行结果和独立评测报告。合法实验可以得出没有合格候选的结果。演示套件无法覆盖独立安全和权限验收，因此保留失败门禁。正式套件需通过 [评测合同](evaluation/README.md) 提供真实、独立的观测。
 
 需要每日自动提交代码实验时，将 `EVOLVER_AUTOMATIC_RESEARCH` 指向包含 `trial_config`、`research_config` 和 `artifact_root` 三个绝对路径的 JSON。每日 DAG 完成后，从证据最多的故障类别创建一个研究任务，任务通过 PostgreSQL 租约恢复。操作员可查询 `GET /v1/runs/{id}/research-job`；自动实验产物仍走独立签字和发布。
+
+同一来源的新旧任务时间窗均有至少 20 条耗时样本且 p95 明显恶化时，自动研究可生成带实际样本数的性能目标。研究接口还会收到固定提交上批准文件的 Go/C11 静态索引。可在研究配置中启用 `architecture: true`，要求至少两个可比较原型。自动实验会把候选、基线、评测摘要和来源写入 `architecture-decision.json`，候选仍需独立审批。
+
+实验在 `checkpoints/` 按 S0–S5 写入摘要链，用于恢复输入、基线、补丁、沙箱测量、评测及报告。手动恢复使用相同参数加 `-resume`。配置、评测器或制品摘要不匹配时停止恢复。该记录恢复的是实验阶段和测量文件，MicroVM 内存和运行中进程保持独立。
 
 评测器选出合格候选时，实验生成 `approval.json`。独立评测方复核真实证据后，用自己的 Ed25519 密钥对该文件的原始字节签名，把 Base64 编码的分离签名交给发布操作员。操作者设置 `EVOLVER_EVALUATION_PUBLIC_KEY`、`EVOLVER_RELEASE_SEED` 和预先创建的绝对 `EVOLVER_CODE_RELEASE_DIR`，然后执行：
 

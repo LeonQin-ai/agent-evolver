@@ -65,4 +65,6 @@ Each report includes paired evidence, group coverage, regression and recovery ra
 
 The evaluator computes the Pareto front of eligible candidates. It sorts that front by total successes, fewer regressions, historical recoveries, novel successes, lower p95 latency, tokens, CPU, peak memory and tool error rate, in that order. The lexically smallest candidate ID wins an exact tie. Selection uses the supplied observations. A production benefit still requires representative cases and operational validation.
 
+An optional trusted `value_model` maps a repeated suite to operator-defined units. It specifies `suite_repetitions`, `success_value`, `latency_ms_cost`, `cpu_ms_cost`, `token_cost` and `sandbox_ms_cost`. The report's `evolution_net_gain` subtracts the measured sandbox time for the baseline and all attempted candidates from the projected paired gain. The report records the workload assumption and each measured delta. The projection leaves release gates and selection unchanged, and covers the sandbox portion of experiment cost.
+
 For an example that compiles and probes actual Light Agent code in the sandbox, see the [C11 ring buffer experiment](guest/ringbuf/README.md).

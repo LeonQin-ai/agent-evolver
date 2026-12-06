@@ -17,6 +17,9 @@ CREATE TABLE IF NOT EXISTS evolver_deployment (
 CREATE UNIQUE INDEX IF NOT EXISTS evolver_deployment_one_current
     ON evolver_deployment (current) WHERE current;
 
+ALTER TABLE evolver_deployment ADD COLUMN IF NOT EXISTS shadow_dwell_seconds bigint NOT NULL DEFAULT 0 CHECK (shadow_dwell_seconds >= 0);
+ALTER TABLE evolver_deployment ADD COLUMN IF NOT EXISTS canary_dwell_seconds bigint NOT NULL DEFAULT 0 CHECK (canary_dwell_seconds >= 0);
+
 CREATE TABLE IF NOT EXISTS evolver_deployment_request (
     request_key text PRIMARY KEY,
     payload_hash text NOT NULL,

@@ -20,10 +20,11 @@ import (
 )
 
 var (
-	releaseID     = regexp.MustCompile(`^[0-9a-f]{64}$`)
-	requestKey    = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}$`)
-	errConflict   = errors.New("deployment state or idempotency conflict")
-	errUnverified = errors.New("signed release could not be verified")
+	releaseID       = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	requestKey      = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}$`)
+	errConflict     = errors.New("deployment state or idempotency conflict")
+	errUnverified   = errors.New("signed release could not be verified")
+	errAutoDisabled = errors.New("automatic promotion is not enabled on this controller")
 )
 
 func tokenHash(value string) [32]byte {
@@ -74,6 +75,8 @@ func respond(w http.ResponseWriter, r *http.Request, status int, value any, err 
 	switch {
 	case errors.Is(err, errConflict):
 		http.Error(w, errConflict.Error(), http.StatusConflict)
+	case errors.Is(err, errAutoDisabled):
+		http.Error(w, errAutoDisabled.Error(), http.StatusConflict)
 	case errors.Is(err, errUnverified):
 		http.Error(w, errUnverified.Error(), http.StatusUnprocessableEntity)
 	case errors.Is(err, pgx.ErrNoRows):
@@ -117,8 +120,9 @@ func (c *Controller) command(ctx context.Context, key, payload string, apply fun
 
 func (c *Controller) create(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Candidate string `json:"candidate"`
-		Baseline  string `json:"baseline"`
+		Candidate   string `json:"candidate"`
+		Baseline    string `json:"baseline"`
+		AutoPromote bool   `json:"auto_promote"`
 	}
 	key, ok := decodeCommand(w, r, &body)
 	if !ok {
@@ -129,7 +133,19 @@ func (c *Controller) create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	out, err := c.command(ctx, key, "create:"+body.Candidate+":"+body.Baseline, func(tx pgx.Tx) (rollout, error) {
+	payload := "create:" + body.Candidate + ":" + body.Baseline
+	if body.AutoPromote {
+		payload += ":auto"
+	}
+	out, err := c.command(ctx, key, payload, func(tx pgx.Tx) (rollout, error) {
+		var shadowDwell, canaryDwell int64
+		if body.AutoPromote {
+			if c.automatic.ShadowDwell == 0 {
+				return rollout{}, errAutoDisabled
+			}
+			shadowDwell = int64(c.automatic.ShadowDwell / time.Second)
+			canaryDwell = int64(c.automatic.CanaryDwell / time.Second)
+		}
 		current, err := readRollout(tx.QueryRow(ctx, "SELECT "+columns+" FROM evolver_deployment WHERE current"))
 		switch {
 		case errors.Is(err, pgx.ErrNoRows):
@@ -152,8 +168,8 @@ func (c *Controller) create(w http.ResponseWriter, r *http.Request) {
 		if _, err := tx.Exec(ctx, "UPDATE evolver_deployment SET current=false,version=version+1 WHERE current"); err != nil {
 			return current, err
 		}
-		result, err := readRollout(tx.QueryRow(ctx, `INSERT INTO evolver_deployment(candidate,baseline,phase,target)
-			VALUES($1,$2,'pending','shadow') RETURNING `+columns, body.Candidate, body.Baseline))
+		result, err := readRollout(tx.QueryRow(ctx, `INSERT INTO evolver_deployment(candidate,baseline,phase,target,shadow_dwell_seconds,canary_dwell_seconds)
+			VALUES($1,$2,'pending','shadow',$3,$4) RETURNING `+columns, body.Candidate, body.Baseline, shadowDwell, canaryDwell))
 		if err != nil {
 			return result, err
 		}

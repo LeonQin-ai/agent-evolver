@@ -127,6 +127,13 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	dagWorkers := 2
+	if setting := os.Getenv("EVOLUTION_DAG_WORKERS"); setting != "" {
+		dagWorkers, err = strconv.Atoi(setting)
+		if err != nil || dagWorkers < 1 || dagWorkers > 8 {
+			return errors.New("EVOLUTION_DAG_WORKERS must be an integer between 1 and 8")
+		}
+	}
 	var sourceGrace time.Duration
 	if value := os.Getenv("EVOLVER_SOURCE_STARTUP_GRACE"); value != "" {
 		sourceGrace, err = time.ParseDuration(value)
@@ -179,7 +186,17 @@ func run() error {
 	if automatic != nil && len(operatorToken) < 32 {
 		return errors.New("automatic research requires an operator token for its audit endpoint")
 	}
-	if platformURL := os.Getenv("EVOLVER_PLATFORM_URL"); platformURL != "" {
+	platformURL := os.Getenv("EVOLVER_PLATFORM_URL")
+	var promotion []deployment.AutomaticPromotion
+	if shadow, canary := os.Getenv("EVOLVER_AUTO_SHADOW_DWELL"), os.Getenv("EVOLVER_AUTO_CANARY_DWELL"); shadow != "" || canary != "" {
+		shadowDwell, shadowErr := time.ParseDuration(shadow)
+		canaryDwell, canaryErr := time.ParseDuration(canary)
+		if shadowErr != nil || canaryErr != nil || platformURL == "" {
+			return errors.New("automatic rollout requires a platform URL and both EVOLVER_AUTO_SHADOW_DWELL and EVOLVER_AUTO_CANARY_DWELL durations")
+		}
+		promotion = append(promotion, deployment.AutomaticPromotion{ShadowDwell: shadowDwell, CanaryDwell: canaryDwell})
+	}
+	if platformURL != "" {
 		if key == nil {
 			return errors.New("platform deployment requires a release signing key")
 		}
@@ -188,7 +205,7 @@ func run() error {
 		if sourceReleases != nil {
 			verify = sourceReleases.verify
 		}
-		controller, err := deployment.New(db, platformURL, platformToken, operatorToken, verify)
+		controller, err := deployment.New(db, platformURL, platformToken, operatorToken, verify, promotion...)
 		if err != nil {
 			return err
 		}
@@ -230,6 +247,7 @@ func run() error {
 		if operatorToken != "" {
 			extensions = append(extensions, func(mux *http.ServeMux) {
 				mux.HandleFunc("GET /v1/lessons/delivery", authorizedOperator(operatorToken, memoryPublisher.status(e)))
+				mux.HandleFunc("GET /v1/lessons/revocations", authorizedOperator(operatorToken, memoryPublisher.revocations(e)))
 			})
 		}
 		workers.Add(1)
@@ -247,6 +265,13 @@ func run() error {
 		}
 		e.work(ctx, location, at, refresh, localRetry, sourceGrace)
 	}()
+	for range dagWorkers - 1 {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			e.workTasks(ctx, localRetry)
+		}()
+	}
 	server := &http.Server{
 		Addr: listen, Handler: e.routes(key, operatorToken, extensions...),
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 15 * time.Second,
@@ -301,13 +326,32 @@ func (e engine) work(ctx context.Context, location *time.Location, at time.Time,
 				}
 			}
 		}
-		call, cancel := context.WithTimeout(ctx, 5*time.Second)
-		progressed, err := e.stepWithLocalRelease(call, localRetry)
-		cancel()
-		if err != nil && ctx.Err() == nil {
-			log.Printf("worker: %v", err)
+		if e.tryTask(ctx, localRetry) {
+			continue
 		}
-		if progressed && err == nil {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticks.C:
+		}
+	}
+}
+
+func (e engine) tryTask(ctx context.Context, localRetry ed25519.PrivateKey) bool {
+	call, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	progressed, err := e.stepWithLocalRelease(call, localRetry)
+	if err != nil && ctx.Err() == nil {
+		log.Printf("worker: %v", err)
+	}
+	return progressed && err == nil
+}
+
+func (e engine) workTasks(ctx context.Context, localRetry ed25519.PrivateKey) {
+	ticks := time.NewTicker(time.Second)
+	defer ticks.Stop()
+	for ctx.Err() == nil {
+		if e.tryTask(ctx, localRetry) {
 			continue
 		}
 		select {
@@ -336,6 +380,8 @@ func (e engine) routes(key ed25519.PrivateKey, operatorToken string, extensions 
 	mux.HandleFunc("GET /v1/evolution/overview", e.evolutionOverview(key))
 	if operatorToken != "" {
 		mux.HandleFunc("POST /v1/events", authorizedOperator(operatorToken, e.event))
+		mux.HandleFunc("POST /v1/lessons/{id}/revoke", authorizedOperator(operatorToken, e.revokeLesson))
+		mux.HandleFunc("GET /v1/observations", authorizedOperator(operatorToken, e.traceObservations))
 		mux.HandleFunc("POST /v1/runs/{id}/cancel", authorizedOperator(operatorToken, e.cancel))
 		mux.HandleFunc("GET /v1/runs/{id}/progress", authorizedOperator(operatorToken, e.runProgress))
 		mux.HandleFunc("POST /v1/strategy/rollback", authorizedOperator(operatorToken, e.changeStrategy("rollback")))
@@ -455,7 +501,7 @@ func (e engine) status(w http.ResponseWriter, r *http.Request) {
 	err = e.db.QueryRow(r.Context(), `SELECT jsonb_build_object(
         'id', r.id, 'trigger', r.trigger_key, 'priority', r.priority,
 		'strategy_revision', r.strategy_revision, 'strategy_generation', r.strategy_generation,
-        'created_at', r.created_at, 'completed_at', r.completed_at, 'cancelled_at', r.cancelled_at,
+        'created_at', r.created_at, 'completed_at', r.completed_at, 'cancelled_at', r.cancelled_at, 'failed_at', r.failed_at,
         'tasks', (SELECT jsonb_object_agg(t.name, to_jsonb(t) - 'run_id' - 'name')
                   FROM evolution_task t WHERE t.run_id=r.id))
         FROM evolution_run r WHERE r.id=$1`, id).Scan(&report)

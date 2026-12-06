@@ -15,12 +15,13 @@ import (
 )
 
 type trace struct {
-	ID              string `json:"id"`
-	Category        string `json:"category"`
-	Succeeded       bool   `json:"succeeded"`
-	RetrySucceeded  *bool  `json:"retry_succeeded,omitempty"`
-	TrustedEvidence bool   `json:"trusted_evidence,omitempty"`
-	Operation       string `json:"operation,omitempty"`
+	ID              string        `json:"id"`
+	Category        string        `json:"category"`
+	Succeeded       bool          `json:"succeeded"`
+	RetrySucceeded  *bool         `json:"retry_succeeded,omitempty"`
+	TrustedEvidence bool          `json:"trusted_evidence,omitempty"`
+	Operation       string        `json:"operation,omitempty"`
+	Metrics         *traceMetrics `json:"metrics,omitempty"`
 }
 
 type node struct {
@@ -37,7 +38,7 @@ var workflow = []node{
 	{"evaluate", []string{"collect", "propose"}},
 	{"select", []string{"evaluate"}},
 	{"capability", []string{"select"}},
-	{"learn", []string{"research", "capability"}},
+	{"learn", []string{"collect", "capability"}},
 	{"strategy_shadow", []string{"collect", "diagnose", "meta", "learn"}},
 }
 
@@ -84,88 +85,79 @@ func (e engine) stepWithLocalRelease(ctx context.Context, localRetry ed25519.Pri
 	}
 	defer tx.Rollback(ctx)
 
-	// All handlers are local and bounded. The run lock and task result share
-	// one transaction, so disconnects leave the task eligible for retry.
+	// Claim an individual ready node so independent nodes in the same run
+	// can proceed. Disconnecting rolls back the node and releases the claim.
 	var id int64
-	var trigger string
-	var cutoff time.Time
+	var trigger, name string
+	var inputs []byte
+	var cutoff, startedAt time.Time
+	var attempts, maxAttempts, timeoutMS int
 	var pin strategyPin
-	err = tx.QueryRow(ctx, `SELECT r.id,r.trigger_key,r.created_at,r.strategy_revision,r.strategy_generation,s.min_failures
-		FROM evolution_run r JOIN evolution_strategy s ON s.revision=r.strategy_revision
-        WHERE r.completed_at IS NULL AND r.cancelled_at IS NULL
-        ORDER BY r.priority DESC,r.id FOR UPDATE OF r SKIP LOCKED LIMIT 1`).
-		Scan(&id, &trigger, &cutoff, &pin.Revision, &pin.Generation, &pin.Threshold)
+	err = tx.QueryRow(ctx, `SELECT r.id,r.trigger_key,r.created_at,r.strategy_revision,r.strategy_generation,s.min_failures,
+		t.name,COALESCE((SELECT jsonb_object_agg(d.name,d.result) FROM evolution_task d
+			WHERE d.run_id=t.run_id AND d.name=ANY(t.dependencies)), '{}'::jsonb),clock_timestamp(),
+		t.attempts,t.max_attempts,t.timeout_ms
+		FROM evolution_task t JOIN evolution_run r ON r.id=t.run_id
+		JOIN evolution_strategy s ON s.revision=r.strategy_revision
+		WHERE t.state='pending' AND t.retry_at<=clock_timestamp()
+		AND r.completed_at IS NULL AND r.cancelled_at IS NULL AND r.failed_at IS NULL
+		AND NOT EXISTS (SELECT 1 FROM unnest(t.dependencies) AS dep(name)
+			WHERE NOT EXISTS (SELECT 1 FROM evolution_task d
+				WHERE d.run_id=t.run_id AND d.name=dep.name AND d.state='completed'))
+		ORDER BY r.priority DESC,r.id,t.name FOR NO KEY UPDATE OF t SKIP LOCKED LIMIT 1`).
+		Scan(&id, &trigger, &cutoff, &pin.Revision, &pin.Generation, &pin.Threshold, &name, &inputs, &startedAt,
+			&attempts, &maxAttempts, &timeoutMS)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
-	var name string
-	var inputs []byte
-	err = tx.QueryRow(ctx, `
-        SELECT t.name, COALESCE((SELECT jsonb_object_agg(d.name,d.result)
-            FROM evolution_task d WHERE d.run_id=t.run_id AND d.name=ANY(t.dependencies)), '{}'::jsonb)
-        FROM evolution_task t
-        WHERE t.run_id=$1 AND t.state='pending' AND NOT EXISTS (
-            SELECT 1 FROM unnest(t.dependencies) AS dep(name)
-            WHERE NOT EXISTS (SELECT 1 FROM evolution_task d
-                WHERE d.run_id=t.run_id AND d.name=dep.name AND d.state='completed'))
-        ORDER BY t.name LIMIT 1`, id).Scan(&name, &inputs)
-	if err != nil {
-		return false, fmt.Errorf("run %d has no runnable task: %w", id, err)
-	}
-	if err := recordRunProgress(ctx, tx, id, "task", name, "started", 0); err != nil {
-		return false, err
-	}
-
-	var result any
-	if name == "collect" {
-		rows, err := tx.Query(ctx, `SELECT id, category, succeeded, retry_succeeded, trusted_evidence, operation
-            FROM evolution_trace WHERE received_at <= $1
-            ORDER BY received_at DESC, id LIMIT 2000`, cutoff)
-		if err != nil {
-			return false, err
-		}
-		evidence, err := pgx.CollectRows(rows, pgx.RowToStructByPos[trace])
-		if err != nil {
-			return false, err
-		}
-		result = evidence
-	} else {
-		if name == "strategy_shadow" {
-			result, err = rehearseStrategy(ctx, tx, id, pin, inputs)
-		} else {
-			result, err = executePinned(name, inputs, pin.Threshold)
-		}
-		if err != nil {
-			return false, err
-		}
-	}
-	data, err := json.Marshal(result)
+	attempt := attempts + 1
+	data, lesson, taskErr, err := executeTaskAttempt(ctx, tx, id, name, cutoff, pin, inputs, time.Duration(timeoutMS)*time.Millisecond)
 	if err != nil {
 		return false, err
 	}
-	if lesson, ok := result.(*verifiedLesson); ok && lesson != nil {
-		_, err := tx.Exec(ctx, `INSERT INTO evolution_lesson(run_id, category, lesson)
-			VALUES ($1,$2,$3) ON CONFLICT (run_id) DO NOTHING`, id, lesson.Category, data)
+	// Serialize finalization, not computation. This lock also orders result
+	// commits against cancellation, while remaining compatible with the
+	// foreign-key locks acquired by concurrent nodes' progress events.
+	var stopped bool
+	if err := tx.QueryRow(ctx, `SELECT cancelled_at IS NOT NULL OR failed_at IS NOT NULL FROM evolution_run
+		WHERE id=$1 FOR NO KEY UPDATE`, id).Scan(&stopped); err != nil {
+		return false, err
+	}
+	if stopped {
+		return true, nil
+	}
+	if err := recordRunProgressAt(ctx, tx, id, "task", name, "started", attempt, &startedAt); err != nil {
+		return false, err
+	}
+	if taskErr != nil {
+		if err := persistTaskFailure(ctx, tx, id, name, attempt, maxAttempts); err != nil {
+			return false, err
+		}
+		return true, tx.Commit(ctx)
+	}
+	if lesson != nil {
+		_, err := tx.Exec(ctx, `INSERT INTO evolution_lesson(run_id, category, lesson, proof_version)
+			VALUES ($1,$2,$3,1) ON CONFLICT (run_id) DO NOTHING`, id, lesson.Category, data)
 		if err != nil {
 			return false, err
 		}
 	}
-	_, err = tx.Exec(ctx, `UPDATE evolution_task SET state='completed', result=$3, completed_at=now()
-        WHERE run_id=$1 AND name=$2`, id, name, data)
+	_, err = tx.Exec(ctx, `UPDATE evolution_task SET state='completed', result=$3, completed_at=clock_timestamp(),attempts=$4
+        WHERE run_id=$1 AND name=$2`, id, name, data, attempt)
 	if err != nil {
 		return false, err
 	}
-	completed, err := tx.Exec(ctx, `UPDATE evolution_run SET completed_at=now() WHERE id=$1
+	completed, err := tx.Exec(ctx, `UPDATE evolution_run SET completed_at=clock_timestamp() WHERE id=$1
         AND NOT EXISTS (SELECT 1 FROM evolution_task WHERE run_id=$1 AND state='pending')`, id)
 	if err != nil {
 		return false, err
 	}
 	if localRetry != nil && completed.RowsAffected() == 1 && isDailyRetryRun(trigger) {
-		if err := activateLocalRetry(ctx, tx, id, localRetry); err != nil {
-			return false, fmt.Errorf("activate local retry for run %d: %w", id, err)
+		if err := reconcileLocalRetry(ctx, tx, id, localRetry); err != nil {
+			return false, fmt.Errorf("reconcile local retry for run %d: %w", id, err)
 		}
 	}
 	return true, tx.Commit(ctx)
@@ -191,6 +183,31 @@ type hypothesis struct {
 }
 
 func holdout(id string) bool { return sha256.Sum256([]byte(id))[0] < 86 }
+
+func isTrustedHoldout(row trace) bool {
+	return row.TrustedEvidence && !row.Succeeded && row.RetrySucceeded != nil && holdout(row.ID)
+}
+
+func replayEvaluation(rows []trace, category string) (evaluation, []string) {
+	result := evaluation{Category: category}
+	var evidence []string
+	for _, row := range rows {
+		if row.Category != category || !isTrustedHoldout(row) {
+			continue
+		}
+		result.Observed++
+		if *row.RetrySucceeded {
+			result.Recovered++
+		}
+		evidence = append(evidence, row.ID)
+	}
+	sort.Strings(evidence)
+	return result, evidence
+}
+
+func (report evaluation) qualified() bool {
+	return report.Observed >= 3 && report.Recovered*2 > report.Observed
+}
 
 func execute(name string, data []byte) (any, error) {
 	return executePinned(name, data, 2)
@@ -267,7 +284,7 @@ func executePinned(name string, data []byte, threshold int) (any, error) {
 		}
 		for _, t := range input.Collect {
 			i, ok := indices[t.Category]
-			if ok && holdout(t.ID) && t.RetrySucceeded != nil {
+			if ok && isTrustedHoldout(t) {
 				results[i].Observed++
 				if *t.RetrySucceeded {
 					results[i].Recovered++
@@ -278,7 +295,7 @@ func executePinned(name string, data []byte, threshold int) (any, error) {
 	case "select":
 		var selected *evaluation
 		for _, candidate := range input.Evaluate {
-			if candidate.Observed >= 3 && candidate.Recovered*2 > candidate.Observed &&
+			if candidate.qualified() &&
 				(selected == nil || candidate.Recovered*selected.Observed > selected.Recovered*candidate.Observed) {
 				selected = &candidate
 			}
@@ -293,12 +310,11 @@ func executePinned(name string, data []byte, threshold int) (any, error) {
 		if input.Capability == nil {
 			return nil, nil
 		}
-		for _, finding := range input.Research {
-			if finding.Category == input.Capability.Category {
-				return &verifiedLesson{finding.Category, finding.Evidence, input.Capability.Evaluation}, nil
-			}
+		replay, evidence := replayEvaluation(input.Collect, input.Capability.Category)
+		if !replay.qualified() || replay != input.Capability.Evaluation {
+			return nil, nil
 		}
-		return nil, errors.New("selected capability missing research evidence")
+		return &verifiedLesson{replay.Category, evidence, replay}, nil
 	default:
 		return nil, fmt.Errorf("unknown task %q", name)
 	}

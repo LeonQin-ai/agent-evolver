@@ -4,7 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"strconv"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -146,10 +149,49 @@ func nullableString(value sql.NullString) *string {
 func (e engine) lessons(w http.ResponseWriter, req *http.Request) {
 	var data []byte
 	err := e.db.QueryRow(req.Context(), `SELECT COALESCE(jsonb_agg(to_jsonb(l) ORDER BY l.run_id DESC), '[]'::jsonb)
-        FROM (SELECT run_id,category,lesson FROM evolution_lesson ORDER BY run_id DESC LIMIT 100) l`).Scan(&data)
+		FROM (SELECT run_id,category,lesson FROM evolution_lesson WHERE proof_version=1 AND revoked_at IS NULL
+			ORDER BY run_id DESC LIMIT 100) l`).Scan(&data)
 	if err != nil {
 		dbError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, json.RawMessage(data))
+}
+
+func (e engine) revokeLesson(w http.ResponseWriter, req *http.Request) {
+	id, err := strconv.ParseInt(req.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		http.Error(w, "invalid run ID", http.StatusBadRequest)
+		return
+	}
+	var body struct {
+		Reason string `json:"reason"`
+	}
+	if !decode(w, req, &body) {
+		return
+	}
+	switch body.Reason {
+	case "invalid_evidence", "superseded", "operator_review":
+	default:
+		http.Error(w, "invalid revocation reason", http.StatusBadRequest)
+		return
+	}
+	var result struct {
+		RunID  int64     `json:"run_id"`
+		At     time.Time `json:"revoked_at"`
+		Reason string    `json:"reason"`
+	}
+	err = e.db.QueryRow(req.Context(), `UPDATE evolution_lesson
+		SET revoked_at=COALESCE(revoked_at,clock_timestamp()), revoke_reason=COALESCE(revoke_reason,$2)
+		WHERE run_id=$1 RETURNING run_id,revoked_at,revoke_reason`, id, body.Reason).
+		Scan(&result.RunID, &result.At, &result.Reason)
+	if errors.Is(err, pgx.ErrNoRows) {
+		http.NotFound(w, req)
+		return
+	}
+	if err != nil {
+		dbError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
 }

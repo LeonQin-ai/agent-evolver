@@ -34,7 +34,43 @@ type researchJob struct {
 	RunID    int64
 	Attempt  int
 	Category string
+	Signal   *performanceSignal
 }
+
+type performanceSignal struct {
+	HistoricalP95MS int64 `json:"historical_p95_ms"`
+	CurrentP95MS    int64 `json:"current_p95_ms"`
+	HistoricalN     int   `json:"historical_samples"`
+	CurrentN        int   `json:"current_samples"`
+}
+
+// Compare paired time windows within one runtime source. The plan receives
+// only the sample counts and percentiles, not the source identity or tasks.
+const enqueuePerformanceResearch = `INSERT INTO evolution_research_job(run_id,category,performance_signal)
+	SELECT r.id,'performance_regression',to_jsonb(chosen)
+	FROM evolution_run r CROSS JOIN LATERAL (
+		WITH measured AS (
+			SELECT metrics->>'source' AS source,(metrics->>'elapsed_ms')::bigint AS elapsed,
+				(metrics->>'recorded_ms')::bigint>=(EXTRACT(EPOCH FROM (r.created_at-interval '1 day'))*1000)::bigint AS recent
+			FROM evolution_trace WHERE metrics->>'stage'='task' AND metrics ? 'source'
+			AND metrics ? 'elapsed_ms' AND metrics ? 'recorded_ms' AND received_at>=r.created_at-interval '8 days' AND received_at<=r.created_at
+			AND (metrics->>'recorded_ms')::bigint BETWEEN (EXTRACT(EPOCH FROM (r.created_at-interval '8 days'))*1000)::bigint
+			AND (EXTRACT(EPOCH FROM r.created_at)*1000)::bigint
+		), grouped AS (
+			SELECT source,count(*) FILTER(WHERE recent) AS current_samples,
+				count(*) FILTER(WHERE NOT recent) AS historical_samples,
+				percentile_disc(0.95) WITHIN GROUP(ORDER BY elapsed) FILTER(WHERE recent) AS current_p95_ms,
+				percentile_disc(0.95) WITHIN GROUP(ORDER BY elapsed) FILTER(WHERE NOT recent) AS historical_p95_ms
+			FROM measured GROUP BY source
+		)
+		SELECT current_samples,historical_samples,current_p95_ms,historical_p95_ms FROM grouped
+		WHERE current_samples>=20 AND historical_samples>=20 AND historical_p95_ms>0
+		AND current_p95_ms*100>=historical_p95_ms*125 AND current_p95_ms>=historical_p95_ms+50
+		ORDER BY current_p95_ms-historical_p95_ms DESC,source LIMIT 1
+	) chosen
+	WHERE r.trigger_key LIKE 'daily:%' AND r.completed_at IS NOT NULL AND r.created_at>=now()-interval '24 hours'
+	AND NOT EXISTS (SELECT 1 FROM evolution_research_job j WHERE j.run_id=r.id)
+	ON CONFLICT(run_id) DO NOTHING`
 
 func newAutomaticResearch(e engine, filename string) (*automaticResearch, error) {
 	if filename == "" {
@@ -73,6 +109,9 @@ func newAutomaticResearch(e engine, filename string) (*automaticResearch, error)
 func (a automaticResearch) claim(ctx context.Context) (researchJob, error) {
 	var job researchJob
 	err := pgx.BeginFunc(ctx, a.db, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, enqueuePerformanceResearch); err != nil {
+			return err
+		}
 		_, err := tx.Exec(ctx, `INSERT INTO evolution_research_job(run_id, category)
             SELECT r.id, focus.category
             FROM evolution_run r JOIN evolution_task task ON task.run_id=r.id AND task.name='research'
@@ -97,8 +136,8 @@ func (a automaticResearch) claim(ctx context.Context) (researchJob, error) {
             ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1
         ) UPDATE evolution_research_job j SET state='running', attempts=attempts+1,
             lease_until=now()+interval '80 minutes'
-          FROM eligible WHERE j.id=eligible.id RETURNING j.id,j.run_id,j.attempts,j.category`).
-			Scan(&job.ID, &job.RunID, &job.Attempt, &job.Category)
+		  FROM eligible WHERE j.id=eligible.id RETURNING j.id,j.run_id,j.attempts,j.category,j.performance_signal`).
+			Scan(&job.ID, &job.RunID, &job.Attempt, &job.Category, &job.Signal)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		}
@@ -142,17 +181,21 @@ func (a automaticResearch) runJob(parent context.Context, job researchJob) {
 		}
 	}
 	objective := fmt.Sprintf("Investigate recurring %q failures from local evolution run %d. Propose and compare routine software reliability, test or performance improvements within the approved source files.", job.Category, job.RunID)
+	if s := job.Signal; s != nil {
+		objective = fmt.Sprintf("Investigate the measured p95 runtime latency change in local evolution run %d: %d ms across %d recent tasks versus %d ms across %d earlier tasks from the same runtime. Use the approved source files to propose bounded performance alternatives and validate them against the independent suite.",
+			job.RunID, s.CurrentP95MS, s.CurrentN, s.HistoricalP95MS, s.HistoricalN)
+	}
 	progress("research_plan", "started")
-	planCtx, stop := context.WithTimeout(ctx, 2*time.Minute)
-	plan, err := a.research.plan(planCtx, a.trial, objective, a.token)
-	stop()
-	root := filepath.Join(a.settings.ArtifactRoot, fmt.Sprintf("run-%d-attempt-%d", job.RunID, job.Attempt))
+	plan, root, resume, err := a.planJob(ctx, job, objective)
 	var selected *string
 	if err == nil {
 		progress("research_plan", "completed")
 		progress("experiment", "started")
 		var report trialReport
-		report, err = a.trial.runExperiment(ctx, plan, root)
+		report, err = a.trial.runCheckpointedExperiment(ctx, plan, root, resume)
+		if err == nil && a.research.Architecture {
+			err = recordArchitectureDecision(root, plan, report)
+		}
 		selected = report.Selected
 		if err == nil {
 			progress("experiment", "completed")
@@ -178,6 +221,31 @@ func (a automaticResearch) runJob(parent context.Context, job researchJob) {
 		job.ID, job.Attempt, phase, diagnostic, root, selected); err != nil {
 		log.Printf("finish automatic research job %d: %v", job.ID, err)
 	}
+}
+
+func (a automaticResearch) planJob(ctx context.Context, job researchJob, objective string) (researchPlan, string, bool, error) {
+	root := filepath.Join(a.settings.ArtifactRoot, fmt.Sprintf("run-%d-attempt-%d", job.RunID, job.Attempt))
+	if job.Attempt > 1 {
+		previous := filepath.Join(a.settings.ArtifactRoot, fmt.Sprintf("run-%d-attempt-%d", job.RunID, job.Attempt-1))
+		_, err := os.Lstat(filepath.Join(previous, "checkpoints", checkpointFilename(1)))
+		if err == nil {
+			var plan researchPlan
+			if err := readJSONFile(filepath.Join(previous, "plan.json"), 16<<20, &plan); err != nil {
+				return plan, previous, false, err
+			}
+			if plan.Objective != objective {
+				return plan, previous, false, errors.New("checkpoint objective does not match the research job")
+			}
+			return plan, previous, true, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return researchPlan{}, previous, false, err
+		}
+	}
+	planCtx, stop := context.WithTimeout(ctx, 2*time.Minute)
+	defer stop()
+	plan, err := a.research.plan(planCtx, a.trial, objective, a.token)
+	return plan, root, false, err
 }
 
 func (a automaticResearch) readJob(w http.ResponseWriter, req *http.Request) {

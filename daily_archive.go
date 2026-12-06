@@ -84,7 +84,8 @@ func (a *dailyArchive) export(ctx context.Context) error {
 			SELECT ev.id FROM evolution_progress_event ev WHERE ev.run_id=r.id ORDER BY ev.id DESC LIMIT 1
 		), 0)
 		FROM evolution_run r
-		WHERE r.id>$1 AND r.trigger_key LIKE 'daily:%' AND r.completed_at IS NOT NULL
+		WHERE r.id>$1 AND r.trigger_key LIKE 'daily:%'
+		AND (r.completed_at IS NOT NULL OR r.cancelled_at IS NOT NULL OR r.failed_at IS NOT NULL)
 		ORDER BY r.id LIMIT $2`, lastID, dailyArchiveBatch)
 		if err != nil {
 			return errors.Join(firstErr, err)
@@ -146,13 +147,15 @@ func (a *dailyArchive) fullRecord(ctx context.Context, runID int64) (dailyArchiv
 func (a *dailyArchive) publish(record dailyArchiveRecord) error {
 	run := record.Run
 	day, err := time.Parse(time.DateOnly, run.DailyDate)
-	if err != nil || run.Trigger != "daily" || run.State != "completed" || run.ID <= 0 {
-		return errors.New("daily record requires a completed run with a valid daily date")
+	if err != nil || run.Trigger != "daily" || run.ID <= 0 ||
+		(run.State != "completed" && run.State != "cancelled" && run.State != "failed") {
+		return errors.New("daily record requires a finished run with a valid daily date")
 	}
 	// Host timezone changes must not produce another name for the same state.
 	record.Run.CreatedAt = run.CreatedAt.UTC()
 	record.Run.CompletedAt = archiveUTC(run.CompletedAt)
 	record.Run.CancelledAt = archiveUTC(run.CancelledAt)
+	record.Run.FailedAt = archiveUTC(run.FailedAt)
 	for i := range record.Tasks {
 		record.Tasks[i].StartedAt = archiveUTC(record.Tasks[i].StartedAt)
 		record.Tasks[i].CompletedAt = archiveUTC(record.Tasks[i].CompletedAt)

@@ -36,10 +36,11 @@ type measuredCandidate struct {
 }
 
 type trialSamples struct {
-	Schema     int                 `json:"schema"`
-	Suite      string              `json:"suite_sha256"`
-	Baseline   measuredArtifact    `json:"baseline"`
-	Candidates []measuredCandidate `json:"candidates"`
+	Schema            int                 `json:"schema"`
+	Suite             string              `json:"suite_sha256"`
+	Baseline          measuredArtifact    `json:"baseline"`
+	Candidates        []measuredCandidate `json:"candidates"`
+	SandboxDurationMS uint64              `json:"sandbox_duration_ms"`
 }
 
 type trialReport struct {
@@ -79,16 +80,20 @@ func (c trialConfig) measure(ctx context.Context, archive string) (sandboxResult
 	if err := json.Unmarshal(output, &vm); err != nil {
 		return vm, fmt.Errorf("invalid sandbox result: %w", err)
 	}
+	return vm, validateSandboxMeasurement(vm)
+}
+
+func validateSandboxMeasurement(vm sandboxResult) error {
 	switch vm.Status {
 	case "passed":
 		if vm.OutputTruncated || vm.ExitCode == nil || *vm.ExitCode != 0 {
-			return vm, errors.New("incomplete sandbox measurements")
+			return errors.New("incomplete sandbox measurements")
 		}
 	case "failed", "timeout":
 	default:
-		return vm, fmt.Errorf("sandbox infrastructure reported %q", vm.Status)
+		return fmt.Errorf("sandbox infrastructure reported %q", vm.Status)
 	}
-	return vm, nil
+	return nil
 }
 
 func (c trialConfig) localMeasurement(ctx context.Context, archive string) ([]byte, error) {
@@ -129,12 +134,13 @@ func runExperimentCommand(ctx context.Context, args []string, out io.Writer) err
 	flags := flag.NewFlagSet("experiment", flag.ContinueOnError)
 	configPath := flags.String("config", "", "trusted experiment settings")
 	planPath := flags.String("plan", "", "reviewed research plan")
-	outputDir := flags.String("out", "", "new artifact directory")
+	outputDir := flags.String("out", "", "artifact directory")
+	resume := flags.Bool("resume", false, "reuse verified checkpoints in an existing experiment")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
 	if *configPath == "" || *planPath == "" || *outputDir == "" || flags.NArg() != 0 {
-		return errors.New("usage: agent-evolver experiment -config FILE -plan FILE -out NEW_DIRECTORY")
+		return errors.New("usage: agent-evolver experiment -config FILE -plan FILE -out DIRECTORY [-resume]")
 	}
 	var config trialConfig
 	if err := readJSONFile(*configPath, 64<<10, &config); err != nil {
@@ -151,7 +157,7 @@ func runExperimentCommand(ctx context.Context, args []string, out io.Writer) err
 	if err != nil {
 		return err
 	}
-	report, err := config.runExperiment(ctx, plan, absolute)
+	report, err := config.runCheckpointedExperiment(ctx, plan, absolute, *resume)
 	if err != nil {
 		return err
 	}
@@ -159,6 +165,10 @@ func runExperimentCommand(ctx context.Context, args []string, out io.Writer) err
 }
 
 func (c trialConfig) runExperiment(ctx context.Context, plan researchPlan, out string) (trialReport, error) {
+	return c.runCheckpointedExperiment(ctx, plan, out, false)
+}
+
+func (c trialConfig) runCheckpointedExperiment(ctx context.Context, plan researchPlan, out string, resume bool) (trialReport, error) {
 	report := trialReport{Schema: 1, Commit: plan.Commit, Rejected: map[string]string{}}
 	tmp, err := os.MkdirTemp("", "evolver-trial-")
 	if err != nil {
@@ -172,15 +182,6 @@ func (c trialConfig) runExperiment(ctx context.Context, plan researchPlan, out s
 	if err := validatePlan(ctx, c, w, plan); err != nil {
 		return report, err
 	}
-	if err := os.Mkdir(out, 0700); err != nil {
-		return report, err
-	}
-	if err := saveJSON(filepath.Join(out, "plan.json"), plan); err != nil {
-		return report, err
-	}
-	if err := writeSourceArchive(ctx, w, plan.Commit, c.ArchivePaths, filepath.Join(tmp, "raw.tar")); err != nil {
-		return report, err
-	}
 	suiteDigest, err := trustedCommand(ctx, 8<<10, c.PythonBinary, c.Evaluator, "--suite", c.Suite, "--digest")
 	if err != nil {
 		return report, err
@@ -189,16 +190,24 @@ func (c trialConfig) runExperiment(ctx context.Context, plan researchPlan, out s
 	if !sha256ID.MatchString(pin) {
 		return report, errors.New("evaluator returned invalid suite digest")
 	}
-	baseFile := filepath.Join(out, "baseline.tar")
-	baseDigest, err := rewriteArchive(filepath.Join(tmp, "raw.tar"), baseFile, nil)
+	journal, err := openExperimentJournal(out, resume)
 	if err != nil {
 		return report, err
 	}
-	baseline, err := c.measure(ctx, baseFile)
+	if err := c.pinTrialInputs(journal, plan, pin); err != nil {
+		return report, err
+	}
+	raw := filepath.Join(tmp, "raw.tar")
+	if err := writeSourceArchive(ctx, w, plan.Commit, c.ArchivePaths, raw); err != nil {
+		return report, err
+	}
+	baseDigest, err := checkpointedBaseline(journal, raw, filepath.Join(tmp, "baseline.tar"))
 	if err != nil {
 		return report, err
 	}
-	if err := saveJSON(filepath.Join(out, "baseline.vm.json"), baseline); err != nil {
+	const baseArchive = "baseline.tar"
+	baseline, err := c.checkpointedMeasurement(ctx, journal, "baseline", baseArchive, "baseline.vm.json", baseDigest)
+	if err != nil {
 		return report, err
 	}
 	if baseline.Status != "passed" {
@@ -209,38 +218,28 @@ func (c trialConfig) runExperiment(ctx context.Context, plan researchPlan, out s
 		return report, err
 	}
 	base.ArtifactSHA256 = baseDigest
-	samples := trialSamples{Schema: 1, Suite: pin, Baseline: base.measuredArtifact}
+	if baseline.DurationMS > 1<<53-1 {
+		return report, errors.New("baseline measurement duration exceeds the evidence range")
+	}
+	samples := trialSamples{Schema: 1, Suite: pin, Baseline: base.measuredArtifact, SandboxDurationMS: baseline.DurationMS}
 	for i, proposal := range plan.Alternatives {
-		slot := filepath.Join(out, fmt.Sprintf("candidate-%02d", i+1))
-		if err := os.Mkdir(slot, 0700); err != nil {
+		slot := fmt.Sprintf("candidate-%02d", i+1)
+		artifact, skipped, err := checkpointedProposal(ctx, w, journal, plan.Commit, proposal, raw, tmp, slot)
+		if err != nil {
 			return report, err
 		}
-		diff, err := w.proposal(ctx, plan.Commit, proposal.Edits)
-		if err != nil {
-			if ctx.Err() != nil {
-				return report, ctx.Err()
-			}
+		if skipped {
 			report.Rejected[proposal.ID] = "patch_preparation_failed"
-			if err := saveJSON(filepath.Join(slot, "preparation.json"), map[string]string{"error": err.Error()}); err != nil {
-				return report, err
-			}
 			continue
 		}
-		if err := os.WriteFile(filepath.Join(slot, "changes.patch"), []byte(diff), 0600); err != nil {
-			return report, err
-		}
-		archive := filepath.Join(slot, "source.tar")
-		artifact, err := rewriteArchive(filepath.Join(tmp, "raw.tar"), archive, proposal.Edits)
+		vm, err := c.checkpointedMeasurement(ctx, journal, proposal.ID, slot+"/source.tar", slot+"/sandbox.json", artifact)
 		if err != nil {
 			return report, err
 		}
-		vm, err := c.measure(ctx, archive)
-		if err != nil {
-			return report, err
+		if vm.DurationMS > (1<<53-1)-samples.SandboxDurationMS {
+			return report, errors.New("sandbox measurement duration overflows the evidence range")
 		}
-		if err := saveJSON(filepath.Join(slot, "sandbox.json"), vm); err != nil {
-			return report, err
-		}
+		samples.SandboxDurationMS += vm.DurationMS
 		if vm.Status != "passed" {
 			report.Rejected[proposal.ID] = vm.Status
 			continue
@@ -252,31 +251,22 @@ func (c trialConfig) runExperiment(ctx context.Context, plan researchPlan, out s
 		candidate.ID, candidate.ArtifactSHA256 = proposal.ID, artifact
 		samples.Candidates = append(samples.Candidates, candidate)
 	}
-	if len(samples.Candidates) > 0 {
-		evidence := filepath.Join(out, "samples.json")
-		if err := saveJSON(evidence, samples); err != nil {
-			return report, err
-		}
-		data, err := trustedCommand(ctx, 16<<20, c.PythonBinary, c.Evaluator, "--suite", c.Suite, "--samples", evidence)
+	data, err := c.checkpointedEvaluation(ctx, journal, samples)
+	if err != nil {
+		return report, err
+	}
+	var approval *experimentApproval
+	if len(data) != 0 {
+		approval, err = approvalFor(plan.Commit, samples, data)
 		if err != nil {
-			return report, err
-		}
-		approval, err := approvalFor(plan.Commit, samples, data)
-		if err != nil {
-			return report, err
-		}
-		if err := os.WriteFile(filepath.Join(out, "evaluation.json"), data, 0600); err != nil {
 			return report, err
 		}
 		if approval != nil {
-			if err := saveJSON(filepath.Join(out, "approval.json"), approval); err != nil {
-				return report, err
-			}
 			report.Selected = &approval.CandidateID
 		}
 		report.Evaluation = data
 	}
-	return report, saveJSON(filepath.Join(out, "report.json"), report)
+	return report, checkpointedReport(journal, report, approval)
 }
 
 func saveJSON(name string, data any) error {

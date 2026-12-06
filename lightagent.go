@@ -111,14 +111,80 @@ func refreshLightAgentSources(ctx context.Context, e engine, sources []*lightAge
 }
 
 type lightAgentRecord struct {
-	ID        *int64          `json:"id"`
-	Timestamp json.RawMessage `json:"ts"`
-	Status    string          `json:"status"`
-	Spans     []struct {
-		ID     *int64 `json:"id"`
-		Name   string `json:"name"`
-		Status int    `json:"status"`
-	} `json:"spans"`
+	ID        *int64           `json:"id"`
+	Timestamp json.RawMessage  `json:"ts"`
+	Status    string           `json:"status"`
+	Spans     []lightAgentSpan `json:"spans"`
+}
+
+type lightAgentSpan struct {
+	ID         *int64 `json:"id"`
+	Name       string `json:"name"`
+	Status     int    `json:"status"`
+	ParentID   *int64 `json:"parent_id"`
+	StepID     *int64 `json:"step_id"`
+	DurationMS *int64 `json:"duration_ms"`
+	TokensIn   *int64 `json:"tokens_in"`
+	TokensOut  *int64 `json:"tokens_out"`
+}
+
+type traceMetrics struct {
+	Source     string `json:"source"`
+	Task       string `json:"task"`
+	Stage      string `json:"stage"`
+	Span       string `json:"span"`
+	Parent     string `json:"parent,omitempty"`
+	Step       *int64 `json:"step,omitempty"`
+	Elapsed    *int64 `json:"elapsed_ms,omitempty"`
+	TokensIn   *int64 `json:"tokens_in,omitempty"`
+	TokensOut  *int64 `json:"tokens_out,omitempty"`
+	RecordedMS *int64 `json:"recorded_ms,omitempty"`
+}
+
+func boundedMetric(n *int64, minimum, maximum int64) *int64 {
+	if n == nil || *n < minimum || *n > maximum {
+		return nil
+	}
+	return n
+}
+
+func nativeIdentity(value string) string {
+	return fmt.Sprintf("la-%x", sha256.Sum256([]byte(value)))
+}
+
+func spanObservation(source, task string, span lightAgentSpan) (trace, bool) {
+	if span.ID == nil || *span.ID <= 0 || (span.Status != 1 && span.Status != -1) {
+		return trace{}, false
+	}
+	var category, stage string
+	switch {
+	case span.Name == "task.run":
+		category, stage = "task", "task"
+	case span.Name == "llm.plan":
+		category, stage = "planning", "planning"
+	case span.Name == "workflow.step":
+		category, stage = "workflow", "workflow"
+	case span.Name == "evolver.file_read.retry":
+		category, stage = "tool", "retry"
+	case strings.HasPrefix(span.Name, "tool."):
+		// Persist a coarse stage, even if a remote endpoint provides a tool
+		// label containing workspace details or a user-chosen tool name.
+		category, stage = "tool", "tool"
+	default:
+		return trace{}, false
+	}
+	id := nativeIdentity(task + "\x00span\x00" + strconv.FormatInt(*span.ID, 10))
+	metrics := traceMetrics{Source: source, Task: task, Stage: stage, Span: id,
+		Step:    boundedMetric(span.StepID, 1, 1<<31-1),
+		Elapsed: boundedMetric(span.DurationMS, 0, 30*24*time.Hour.Milliseconds())}
+	if span.ParentID != nil && *span.ParentID > 0 && *span.ParentID != *span.ID {
+		metrics.Parent = nativeIdentity(task + "\x00span\x00" + strconv.FormatInt(*span.ParentID, 10))
+	}
+	if stage == "task" {
+		metrics.TokensIn = boundedMetric(span.TokensIn, 0, 1<<31-1)
+		metrics.TokensOut = boundedMetric(span.TokensOut, 0, 1<<31-1)
+	}
+	return trace{ID: id, Category: category, Succeeded: span.Status == 1, Metrics: &metrics}, true
 }
 
 func (a *lightAgent) fetch(ctx context.Context) ([]trace, error) {
@@ -164,13 +230,30 @@ func (a *lightAgent) get(ctx context.Context, endpoint *url.URL) ([]byte, int, e
 }
 
 func (a *lightAgent) normalize(records []lightAgentRecord) []trace {
+	return a.normalizeVersion(records, 1)
+}
+
+func (a *lightAgent) normalizeVersion(records []lightAgentRecord, version int) []trace {
 	rows := make([]trace, 0, len(records))
+	source := nativeIdentity("source\x00" + a.source)
 	for _, r := range records {
 		if r.ID == nil || *r.ID < 0 || len(r.Timestamp) == 0 || string(r.Timestamp) == "null" {
 			continue
 		}
 		identity := a.source + "\x00" + strconv.FormatInt(*r.ID, 10) + "\x00" + string(r.Timestamp)
+		task := nativeIdentity(identity)
+		var timestamp int64
+		var recorded *int64
+		if version == 2 && json.Unmarshal(r.Timestamp, &timestamp) == nil {
+			recorded = boundedMetric(&timestamp, 946684800000, 4133980800000)
+		}
 		for _, span := range r.Spans {
+			if version == 2 {
+				if observed, ok := spanObservation(source, task, span); ok {
+					observed.Metrics.RecordedMS = recorded
+					rows = append(rows, observed)
+				}
+			}
 			if span.Name != "evolver.file_read.retry" || span.ID == nil || *span.ID <= 0 ||
 				(span.Status != -1 && span.Status != 1) {
 				continue
@@ -214,6 +297,7 @@ type nativeTracePage struct {
 	Next    string             `json:"next_cursor"`
 	More    *bool              `json:"has_more"`
 	Skipped int                `json:"skipped_records"`
+	Version int                `json:"version"`
 }
 
 func (a *lightAgent) fetchPage(ctx context.Context, cursor string) (nativeTracePage, error) {
@@ -224,8 +308,14 @@ func (a *lightAgent) fetchPage(ctx context.Context, cursor string) (nativeTraceP
 	if cursor != "" {
 		query.Set("after", cursor)
 	}
+	query.Set("version", "2")
 	urlCopy.RawQuery = query.Encode()
 	data, status, err := a.get(ctx, &urlCopy)
+	if err == nil && status == http.StatusBadRequest {
+		query.Del("version")
+		urlCopy.RawQuery = query.Encode()
+		data, status, err = a.get(ctx, &urlCopy)
+	}
 	if err != nil {
 		return page, err
 	}
@@ -249,7 +339,8 @@ func (a *lightAgent) fetchPage(ctx context.Context, cursor string) (nativeTraceP
 	if err := json.Unmarshal(data, &page); err != nil {
 		return page, err
 	}
-	if page.Records == nil || page.More == nil || len(page.Records) > 100 || len(page.Next) > 512 || page.Skipped < 0 ||
+	if (page.Version != 0 && page.Version != 1 && page.Version != 2) ||
+		page.Records == nil || page.More == nil || len(page.Records) > 100 || len(page.Next) > 512 || page.Skipped < 0 ||
 		((len(page.Records) > 0 || *page.More) && (page.Next == "" || page.Next == cursor)) ||
 		(cursor != "" && page.Next == "") {
 		return page, errors.New("invalid or non-advancing Light Agent trace page")
@@ -294,7 +385,7 @@ func (a *lightAgent) collect(ctx context.Context, e engine) error {
 			if err != nil {
 				return err
 			}
-			return storeTraces(ctx, tx, a.normalize(page.Records))
+			return storeTraces(ctx, tx, a.normalizeVersion(page.Records, page.Version))
 		})
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil // Another collector moved this source forward.
@@ -319,8 +410,16 @@ func storeTraces(ctx context.Context, tx pgx.Tx, rows []trace) error {
 	}
 	batch := &pgx.Batch{}
 	for _, row := range rows {
-		batch.Queue(`INSERT INTO evolution_trace(id,category,succeeded,retry_succeeded) VALUES ($1,$2,$3,$4)
-			ON CONFLICT(id) DO NOTHING`, row.ID, row.Category, row.Succeeded, row.RetrySucceeded)
+		var metrics []byte
+		if row.Metrics != nil {
+			var err error
+			metrics, err = json.Marshal(row.Metrics)
+			if err != nil {
+				return err
+			}
+		}
+		batch.Queue(`INSERT INTO evolution_trace(id,category,succeeded,retry_succeeded,metrics) VALUES ($1,$2,$3,$4,$5)
+			ON CONFLICT(id) DO NOTHING`, row.ID, row.Category, row.Succeeded, row.RetrySucceeded, metrics)
 	}
 	return tx.SendBatch(ctx, batch).Close()
 }

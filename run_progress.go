@@ -28,25 +28,33 @@ func recordRunProgress(
 	scope, stage, event string,
 	attempt int,
 ) error {
+	return recordRunProgressAt(ctx, executor, runID, scope, stage, event, attempt, nil)
+}
+
+func recordRunProgressAt(ctx context.Context, executor runProgressExecutor, runID int64,
+	scope, stage, event string, attempt int, at *time.Time,
+) error {
 	var valid bool
 	switch scope {
 	case "task":
 		for _, task := range workflow {
 			if task.name == stage {
-				valid = event == "started" && attempt == 0
+				valid = (event == "started" && attempt >= 0 && attempt <= 8) ||
+					(event == "failed" && attempt > 0 && attempt <= 8)
 				break
 			}
 		}
 	case "automatic":
 		valid = (stage == "research_plan" || stage == "experiment") && attempt > 0 &&
 			(event == "started" || event == "completed" || event == "failed")
-		valid = valid || (stage == "local_retry_release" && event == "completed" && attempt == 1)
+		retryStage := stage == "local_retry_release" || stage == "local_retry_review" || stage == "local_retry_rollback"
+		valid = valid || (retryStage && event == "completed" && attempt == 1)
 	}
 	if runID <= 0 || !valid {
 		return errors.New("invalid evolution progress milestone")
 	}
-	_, err := executor.Exec(ctx, `SELECT record_evolution_progress_event($1,$2,$3,$4,NULLIF($5,0))`,
-		runID, scope, stage, event, attempt)
+	_, err := executor.Exec(ctx, `SELECT record_evolution_progress_event_at($1,$2,$3,$4,NULLIF($5,0),$6)`,
+		runID, scope, stage, event, attempt, at)
 	return err
 }
 
@@ -57,6 +65,7 @@ type runProgressRun struct {
 	CreatedAt   time.Time  `json:"created_at"`
 	CompletedAt *time.Time `json:"completed_at,omitempty"`
 	CancelledAt *time.Time `json:"cancelled_at,omitempty"`
+	FailedAt    *time.Time `json:"failed_at,omitempty"`
 	State       string     `json:"state"`
 }
 
@@ -64,6 +73,9 @@ type runProgressTask struct {
 	Name         string     `json:"name"`
 	State        string     `json:"state"`
 	Dependencies []string   `json:"dependencies"`
+	Attempts     int        `json:"attempts"`
+	MaxAttempts  int        `json:"max_attempts"`
+	TimeoutMS    int        `json:"timeout_ms"`
 	StartedAt    *time.Time `json:"started_at,omitempty"`
 	CompletedAt  *time.Time `json:"completed_at,omitempty"`
 }
@@ -148,9 +160,9 @@ func (e engine) readRunProgress(ctx context.Context, id int64, filter runProgres
 
 	var triggerKey string
 	run := &report.Run
-	err = tx.QueryRow(ctx, `SELECT id, trigger_key, created_at, completed_at, cancelled_at
+	err = tx.QueryRow(ctx, `SELECT id, trigger_key, created_at, completed_at, cancelled_at, failed_at
 		FROM evolution_run WHERE id=$1`, id).
-		Scan(&run.ID, &triggerKey, &run.CreatedAt, &run.CompletedAt, &run.CancelledAt)
+		Scan(&run.ID, &triggerKey, &run.CreatedAt, &run.CompletedAt, &run.CancelledAt, &run.FailedAt)
 	if err != nil {
 		return report, err
 	}
@@ -171,10 +183,12 @@ func (e engine) readRunProgress(ctx context.Context, id int64, filter runProgres
 		run.State = "completed"
 	case run.CancelledAt != nil:
 		run.State = "cancelled"
+	case run.FailedAt != nil:
+		run.State = "failed"
 	default:
 		run.State = "pending"
 	}
-	rows, err := tx.Query(ctx, `SELECT t.name, t.state, t.dependencies,
+	rows, err := tx.Query(ctx, `SELECT t.name,t.state,t.dependencies,t.attempts,t.max_attempts,t.timeout_ms,
 		(SELECT ev.occurred_at FROM evolution_progress_event ev
 		 WHERE ev.run_id=t.run_id AND ev.scope='task' AND ev.stage=t.name AND ev.event='started'
 		 ORDER BY ev.id DESC LIMIT 1),

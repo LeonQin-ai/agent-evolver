@@ -13,7 +13,7 @@ import (
 // Project the public fields explicitly. Task results contain private traces, and
 // neither those results nor full trigger keys belong in the desktop overview.
 const overviewQuery = `WITH daily AS (
-	SELECT id, split_part(trigger_key, ':', 2) AS day, created_at, completed_at, cancelled_at
+	SELECT id, split_part(trigger_key, ':', 2) AS day, created_at, completed_at, cancelled_at, failed_at
 	FROM evolution_run WHERE trigger_key LIKE 'daily:%' ORDER BY id DESC LIMIT 1
 ), last_change AS (
 	SELECT ev.*, prior.min_failures AS old_minimum, next.min_failures AS new_minimum,
@@ -35,10 +35,12 @@ SELECT jsonb_build_object('revision', c.revision, 'generation', c.generation,
 		'lost_recoveries', CASE WHEN action='promote' THEN COALESCE(report->'lost_recoveries', '0'::jsonb) ELSE '0'::jsonb END)
 	FROM last_change),
 	(SELECT jsonb_build_object('id', d.id, 'date', day, 'started_at', d.created_at,
-		'finished_at', COALESCE(d.completed_at, d.cancelled_at),
-		'state', CASE WHEN d.completed_at IS NOT NULL THEN 'completed' WHEN d.cancelled_at IS NOT NULL THEN 'cancelled' ELSE 'pending' END,
+		'finished_at', COALESCE(d.completed_at, d.cancelled_at, d.failed_at),
+		'state', CASE WHEN d.completed_at IS NOT NULL THEN 'completed' WHEN d.cancelled_at IS NOT NULL THEN 'cancelled'
+			WHEN d.failed_at IS NOT NULL THEN 'failed' ELSE 'pending' END,
 		'stages_completed', stages.done, 'stages_total', stages.total,
-		'outcome', CASE WHEN d.cancelled_at IS NOT NULL THEN 'cancelled' WHEN d.completed_at IS NULL THEN 'pending'
+		'outcome', CASE WHEN d.cancelled_at IS NOT NULL THEN 'cancelled' WHEN d.failed_at IS NOT NULL THEN 'failed'
+			WHEN d.completed_at IS NULL THEN 'pending'
 			WHEN shadow.result->>'action' IN ('promoted','rejected','frozen','insufficient_fresh_evidence','stale_baseline')
 			THEN shadow.result->>'action' ELSE 'unchanged' END,
 		'holdout', CASE WHEN jsonb_typeof(sel.result->'candidate')='object' THEN jsonb_build_object(
