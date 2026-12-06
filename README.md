@@ -18,7 +18,7 @@ Agent Evolver 是独立于 Light Agent 和 Super Agent Platform 的进化控制�
 
 ## 启动
 
-需要 Go 1.23+ 与 PostgreSQL。建一个专用空库，并为连接账户授予创建表的权限。启动时服务会初始化数据库结构。
+需要 Go 1.26 与 PostgreSQL。源码构建使用 `go.mod` 声明的补丁版本。建一个专用空库，并为连接账户授予创建表的权限。启动时服务会初始化数据库结构。
 
 ```powershell
 $env:DATABASE_URL = 'postgres://evolver:password@127.0.0.1:5432/evolver'
