@@ -1,5 +1,6 @@
 /.env
 /agent-evolver.exe
 /agent-evolver
+/dist/windows/
 __pycache__/
 *.py[cod]

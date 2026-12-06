@@ -127,6 +127,13 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	var sourceGrace time.Duration
+	if value := os.Getenv("EVOLVER_SOURCE_STARTUP_GRACE"); value != "" {
+		sourceGrace, err = time.ParseDuration(value)
+		if err != nil || sourceGrace < 0 || sourceGrace > time.Minute {
+			return errors.New("EVOLVER_SOURCE_STARTUP_GRACE must be a duration between 0 and 1m")
+		}
+	}
 	boot, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	db, err := pgxpool.New(boot, dsn)
@@ -238,7 +245,7 @@ func run() error {
 		if len(sources) != 0 {
 			refresh = func(call context.Context) error { return refreshLightAgentSources(call, e, sources) }
 		}
-		e.work(ctx, location, at, refresh, localRetry)
+		e.work(ctx, location, at, refresh, localRetry, sourceGrace)
 	}()
 	server := &http.Server{
 		Addr: listen, Handler: e.routes(key, operatorToken, extensions...),
@@ -263,31 +270,35 @@ func run() error {
 	}
 }
 
-func (e engine) work(ctx context.Context, location *time.Location, at time.Time, refresh func(context.Context) error, localRetry ed25519.PrivateKey) {
+func (e engine) work(ctx context.Context, location *time.Location, at time.Time, refresh func(context.Context) error, localRetry ed25519.PrivateKey, sourceGrace time.Duration) {
 	ticks := time.NewTicker(time.Second)
 	defer ticks.Stop()
+	startupDeadline := time.Now().Add(sourceGrace)
 	var lastDate string
 	var refreshedDate string
 	for ctx.Err() == nil {
 		now := time.Now().In(location)
 		date := now.Format(time.DateOnly)
 		if date != lastDate && now.Hour()*60+now.Minute() >= at.Hour()*60+at.Minute() {
+			var refreshErr error
 			if refresh != nil && refreshedDate != date {
-				refreshedDate = date
 				call, cancel := context.WithTimeout(ctx, 15*time.Second)
-				err := refresh(call)
+				refreshErr = refresh(call)
 				cancel()
-				if err != nil && ctx.Err() == nil {
-					log.Printf("daily trace refresh: %v", err)
-				}
 			}
-			call, cancel := context.WithTimeout(ctx, 5*time.Second)
-			_, err := e.start(call, "daily:"+date)
-			cancel()
-			if err == nil {
-				lastDate = date
-			} else {
-				log.Printf("daily schedule: %v", err)
+			if refreshErr == nil || !time.Now().Before(startupDeadline) {
+				refreshedDate = date
+				if refreshErr != nil && ctx.Err() == nil {
+					log.Printf("daily trace refresh: %v", refreshErr)
+				}
+				call, cancel := context.WithTimeout(ctx, 5*time.Second)
+				_, err := e.start(call, "daily:"+date)
+				cancel()
+				if err == nil {
+					lastDate = date
+				} else if ctx.Err() == nil {
+					log.Printf("daily schedule: %v", err)
+				}
 			}
 		}
 		call, cancel := context.WithTimeout(ctx, 5*time.Second)

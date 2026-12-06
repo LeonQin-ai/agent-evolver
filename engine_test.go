@@ -223,9 +223,17 @@ func TestPersistentDAG(t *testing.T) {
 	t.Run("daily schedule", func(t *testing.T) {
 		workerCtx, stop := context.WithCancel(ctx)
 		done := make(chan struct{})
+		var refreshAttempts int
+		refresh := func(context.Context) error {
+			refreshAttempts++
+			if refreshAttempts == 1 {
+				return fmt.Errorf("desktop is still starting")
+			}
+			return nil
+		}
 		go func() {
 			defer close(done)
-			(engine{db}).work(workerCtx, time.UTC, time.Time{}, nil, nil)
+			(engine{db}).work(workerCtx, time.UTC, time.Time{}, refresh, nil, 5*time.Second)
 		}()
 		date := "daily:" + time.Now().UTC().Format(time.DateOnly)
 		var count int
@@ -240,6 +248,9 @@ func TestPersistentDAG(t *testing.T) {
 		<-done
 		if err != nil || count != 1 {
 			t.Fatalf("daily run did not complete: count=%d, error=%v", count, err)
+		}
+		if refreshAttempts != 2 {
+			t.Fatalf("daily schedule did not wait for the desktop source: got %d refresh attempts", refreshAttempts)
 		}
 		a := automaticResearch{engine: engine{db}}
 		job, err := a.claim(ctx)
