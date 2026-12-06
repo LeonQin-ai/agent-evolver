@@ -4,6 +4,7 @@
 import ctypes
 import io
 import json
+import mmap
 import os
 import resource
 import shutil
@@ -12,6 +13,7 @@ import struct
 import subprocess
 import tarfile
 import time
+from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 
 INPUT = Path("/dev/vdb")
@@ -22,6 +24,7 @@ CONFIG = Path("/etc/evolver-suite.json")
 INPUT_LIMIT = 64 << 20
 OUTPUT_LIMIT = 32 << 10
 RESULT_LIMIT = 512 << 10
+SNAPSHOT_BLOCK = 4096
 GUEST_UID = 65534
 GUEST_GID = 65534
 LIBC = ctypes.CDLL(None, use_errno=True)
@@ -65,14 +68,66 @@ def prepare_devices():
     RESULT.chmod(0o600)
 
 
+def payload_size(header):
+    if len(header) != 16 or header[:8] != b"EVOINP1\0":
+        raise ValueError("invalid input disk header")
+    size, = struct.unpack(">Q", header[8:])
+    if not 0 < size <= INPUT_LIMIT:
+        raise ValueError("invalid input disk length")
+    return size
+
+
 def capsule():
     with INPUT.open("rb") as source:
-        if source.read(8) != b"EVOINP1\0":
-            raise ValueError("invalid input disk magic")
-        size, = struct.unpack(">Q", source.read(8))
-        if not 0 < size <= INPUT_LIMIT:
-            raise ValueError("invalid input disk length")
+        size = payload_size(source.read(16))
         data = source.read(size)
+    if len(data) != size:
+        raise ValueError("short input disk")
+    return data
+
+
+@contextmanager
+def direct_reader(path, block_size):
+    # Restored guest page caches can contain sectors from the template disks.
+    # Aligned direct I/O reads the backing disks attached to this invocation.
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECT)
+    try:
+        with mmap.mmap(-1, block_size) as buffer:
+            def read(offset):
+                count = os.preadv(fd, [buffer], offset)
+                return buffer[:count]
+
+            yield read
+    finally:
+        os.close(fd)
+
+
+def snapshot_barrier():
+    with RESULT.open("r+b") as disk:
+        disk.write(b"EVOSNP1\0")
+        disk.flush()
+        os.fsync(disk.fileno())
+    with direct_reader(RESULT, SNAPSHOT_BLOCK) as read:
+        while True:
+            gate = read(RESULT_LIMIT - SNAPSHOT_BLOCK)
+            if len(gate) != SNAPSHOT_BLOCK:
+                raise ValueError("incomplete snapshot result gate")
+            if gate.startswith(b"EVORUN1\0"):
+                now, = struct.unpack(">Q", gate[8:16])
+                time.clock_settime_ns(time.CLOCK_REALTIME, now)
+                return
+            time.sleep(0.02)
+
+
+def snapshot_capsule():
+    block_size = 64 << 10
+    with direct_reader(INPUT, block_size) as read:
+        head = read(0)
+        size = payload_size(head[:16])
+        data = bytearray(head[16:16 + size])
+        for offset in range(block_size, 16 + size, block_size):
+            block = read(offset)
+            data.extend(block[:size - len(data)])
     if len(data) != size:
         raise ValueError("short input disk")
     return data
@@ -205,14 +260,18 @@ def main():
     if os.getpid() != 1:
         raise SystemExit("evolver-guest must run as a Firecracker guest init")
     mount("/proc", "proc", "nosuid,nodev,noexec,hidepid=2")
-    if "init=/usr/local/libexec/evolver-guest" not in Path("/proc/cmdline").read_text().split():
+    boot_args = Path("/proc/cmdline").read_text().split()
+    if "init=/usr/local/libexec/evolver-guest" not in boot_args:
         raise SystemExit("guest boot arguments do not include the Evolver init")
     try:
         prepare_devices()
         mount(WORK, "tmpfs", "nosuid,nodev,size=192m,mode=0755")
         argv = trusted_suite()
+        use_snapshot = "evolver.snapshot=1" in boot_args
+        if use_snapshot:
+            snapshot_barrier()
         SOURCE.mkdir()
-        unpack_candidate(capsule(), SOURCE)
+        unpack_candidate(snapshot_capsule() if use_snapshot else capsule(), SOURCE)
         result = execute(argv)
     except Exception as err:
         result = {"status": "error", "error": str(err).encode("utf-8", "replace")[:2048].decode("utf-8", "ignore")}

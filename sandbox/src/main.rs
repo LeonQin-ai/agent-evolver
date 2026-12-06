@@ -62,12 +62,13 @@ fn guest_result(data: &[u8]) -> Result<GuestResult, String> {
     }
 }
 
-fn flags(
-    mut args: impl Iterator<Item = OsString>,
-) -> Option<(PathBuf, PathBuf)> {
-    if args.next()? != "run" {
-        return None;
-    }
+enum Invocation {
+    Run(PathBuf, PathBuf),
+    Prepare(PathBuf),
+}
+
+fn flags(mut args: impl Iterator<Item = OsString>) -> Option<Invocation> {
+    let command = args.next()?;
     let mut config = None;
     let mut input = None;
     while let Some(arg) = args.next() {
@@ -79,7 +80,11 @@ fn flags(
             return None;
         }
     }
-    Some((config?, input?))
+    match (command.to_str()?, config?, input) {
+        ("run", config, Some(input)) => Some(Invocation::Run(config, input)),
+        ("snapshot-prepare", config, None) => Some(Invocation::Prepare(config)),
+        _ => None,
+    }
 }
 
 fn run(config: PathBuf, input: PathBuf) -> Result<GuestResult, String> {
@@ -93,9 +98,13 @@ fn run(config: PathBuf, input: PathBuf) -> Result<GuestResult, String> {
 }
 
 fn main() -> ExitCode {
-    let Some((config, input)) = flags(std::env::args_os().skip(1)) else {
-        eprintln!("usage: evolver-sandbox run --config /trusted/operator.json --input /spool/candidate.tar");
+    let Some(invocation) = flags(std::env::args_os().skip(1)) else {
+        eprintln!("usage: evolver-sandbox run --config /trusted/operator.json --input /spool/candidate.tar\n       evolver-sandbox snapshot-prepare --config /trusted/operator.json");
         return ExitCode::from(2);
+    };
+    let (config, input) = match invocation {
+        Invocation::Run(config, input) => (config, input),
+        Invocation::Prepare(config) => return prepare_snapshot(config),
     };
     let start = Instant::now();
     let result = run(config, input);
@@ -120,6 +129,26 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     ExitCode::from(exit)
+}
+
+fn prepare_snapshot(config: PathBuf) -> ExitCode {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let result = linux::prepare(&config);
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    let result: Result<(), String> = {
+        let _ = config;
+        Err("Firecracker snapshot preparation requires a Linux x86_64 KVM host".into())
+    };
+    match result {
+        Ok(()) => {
+            println!(r#"{{"status":"prepared","phase":"S0","single_use":true}}"#);
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("prepare S0 snapshot: {error}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 #[cfg(test)]

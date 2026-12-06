@@ -1,8 +1,11 @@
 """Run a smoke capsule through a provisioned Firecracker smoke image."""
 
+from __future__ import annotations
+
 import argparse
 import io
 import json
+import re
 import subprocess
 import sys
 import tarfile
@@ -20,8 +23,8 @@ EXPECTED = {
 }
 
 
-def run(sandbox: Path, config: Path, spool: Path, timeout: int):
-    sample = b"agent-evolver sandbox smoke\n"
+def run(sandbox: Path, config: Path, spool: Path, timeout: int, marker: str, expected_error: str | None):
+    sample = f"agent-evolver sandbox smoke {marker}\n".encode("ascii")
     with tempfile.NamedTemporaryFile(dir=spool.resolve(), prefix="smoke-", suffix=".tar") as file:
         entry = tarfile.TarInfo("smoke.txt")
         entry.size = len(sample)
@@ -36,6 +39,11 @@ def run(sandbox: Path, config: Path, spool: Path, timeout: int):
             timeout=timeout,
             check=False,
         )
+    if expected_error is not None:
+        report = json.loads(result.stdout)
+        if result.returncode != 1 or report.get("status") != "error" or expected_error not in report.get("error", ""):
+            raise ValueError(f"runner did not reject snapshot as expected: {report!r}")
+        return {"rejected": expected_error}
     if result.returncode:
         detail = result.stdout or result.stderr
         raise ValueError(f"runner exited with code {result.returncode}: {detail.decode(errors='replace').strip()}")
@@ -49,8 +57,10 @@ def run(sandbox: Path, config: Path, spool: Path, timeout: int):
     ):
         raise ValueError(f"guest did not complete the smoke suite: {report!r}")
     checks = json.loads(report["output"])
-    if checks != EXPECTED or any(value is not True for value in checks.values()):
+    if checks.get("marker") != marker or any(checks.get(name) is not value for name, value in EXPECTED.items()):
         raise ValueError(f"unexpected isolation checks: {checks!r}")
+    if set(checks) != EXPECTED.keys() | {"marker"}:
+        raise ValueError(f"unexpected smoke output: {checks!r}")
     return checks
 
 
@@ -60,6 +70,8 @@ def main():
     cli.add_argument("--config", required=True, type=Path, help="sandbox client config bound to the smoke image")
     cli.add_argument("--spool", required=True, type=Path, help="sandbox input spool configured on the execution host")
     cli.add_argument("--timeout", type=int, default=180)
+    cli.add_argument("--marker", default="default", help="unique ASCII marker checked inside the guest")
+    cli.add_argument("--expect-error", help="require a runner infrastructure error containing this text")
     args = cli.parse_args()
     if sys.platform != "linux":
         cli.error("the smoke test requires the configured Linux/KVM execution host")
@@ -67,8 +79,10 @@ def main():
         cli.error("all paths must be absolute")
     if not 1 <= args.timeout <= 980:
         cli.error("--timeout must be between 1 and 980 seconds")
+    if not re.fullmatch(r"[a-z0-9-]{1,40}", args.marker):
+        cli.error("--marker must contain 1 to 40 lowercase ASCII letters, digits or hyphens")
     try:
-        print(json.dumps(run(args.sandbox, args.config, args.spool, args.timeout), sort_keys=True))
+        print(json.dumps(run(args.sandbox, args.config, args.spool, args.timeout, args.marker, args.expect_error), sort_keys=True))
     except (OSError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
         print(f"sandbox smoke: {error}", file=sys.stderr)
         return 1

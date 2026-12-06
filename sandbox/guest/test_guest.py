@@ -1,11 +1,13 @@
 import importlib.util
 import io
+import struct
 import sys
 import tarfile
 import tempfile
 import types
 import unittest
 from importlib.machinery import SourceFileLoader
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -44,6 +46,43 @@ class GuestInputTests(unittest.TestCase):
             with self.subTest(name=entry.name), tempfile.TemporaryDirectory() as directory:
                 with self.assertRaises(ValueError):
                     guest.unpack_candidate(archive([(entry, b"")]), Path(directory))
+
+    def test_snapshot_capsule_reads_fresh_blocks_across_sector_boundary(self):
+        block_size = 64 << 10
+        data = b"a" * block_size + b"b" * 37
+        disk = b"EVOINP1\0" + struct.pack(">Q", len(data)) + data
+
+        @contextmanager
+        def reader(path, block):
+            self.assertEqual(path, guest.INPUT)
+            self.assertEqual(block, block_size)
+            yield lambda offset: disk[offset:offset + block]
+
+        with patch.object(guest, "direct_reader", reader):
+            self.assertEqual(guest.snapshot_capsule(), data)
+
+    def test_barrier_waits_for_resume_and_sets_current_time(self):
+        current_time = 1_700_000_000_000_000_000
+        resumed = (b"EVORUN1\0" + struct.pack(">Q", current_time)).ljust(guest.SNAPSHOT_BLOCK, b"\0")
+        values = iter([bytes(guest.SNAPSHOT_BLOCK), resumed])
+
+        @contextmanager
+        def reader(path, block):
+            self.assertEqual(path, guest.RESULT)
+            self.assertEqual(block, guest.SNAPSHOT_BLOCK)
+            yield lambda offset: next(values)
+
+        with tempfile.TemporaryDirectory() as directory:
+            result = Path(directory) / "result"
+            result.write_bytes(bytes(guest.RESULT_LIMIT))
+            with patch.object(guest, "direct_reader", reader), patch.object(guest, "RESULT", result), \
+                    patch.object(guest.time, "sleep") as waited, \
+                    patch.object(guest.time, "clock_settime_ns", create=True) as set_clock, \
+                    patch.object(guest.time, "CLOCK_REALTIME", 0, create=True):
+                guest.snapshot_barrier()
+            self.assertEqual(result.read_bytes()[:8], b"EVOSNP1\0")
+            waited.assert_called_once_with(0.02)
+            set_clock.assert_called_once_with(0, current_time)
 
 
 if __name__ == "__main__":

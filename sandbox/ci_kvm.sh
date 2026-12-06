@@ -9,6 +9,7 @@ download=$(mktemp -d)
 trap 'sudo rm -rf -- "$base"; rm -rf -- "$download"' EXIT
 sudo chmod 0755 "$base"
 sudo install -d -m 0755 "$base/jails" "$base/guest"
+sudo install -d -m 0700 "$base/snapshots"
 sudo install -d -m 0700 -o "$(id -u)" -g "$(id -g)" "$base/inbox"
 
 version=v1.14.0
@@ -66,3 +67,19 @@ exec sudo -- "$base/runner" "\$@"
 EOF
 sudo chmod 0555 "$base/ci-run"
 python3 sandbox/smoke_kvm.py --sandbox "$base/ci-run" --config "$base/config.json" --spool "$base/inbox"
+
+sed "/\"jail_base\"/a\\  \"snapshot_dir\": \"$base/snapshots\"," "$base/config.json" | sudo tee "$base/snapshot.json" >/dev/null
+warm() {
+    python3 sandbox/smoke_kvm.py --sandbox "$base/ci-run" --config "$base/snapshot.json" --spool "$base/inbox" "$@"
+}
+sudo "$base/runner" snapshot-prepare --config "$base/snapshot.json"
+warm --marker warm-first
+warm --expect-error 'no prepared S0 snapshot is available'
+sudo "$base/runner" snapshot-prepare --config "$base/snapshot.json"
+warm --marker warm-second
+sudo "$base/runner" snapshot-prepare --config "$base/snapshot.json"
+sed 's/"memory_mib": 512/"memory_mib": 1024/' "$base/snapshot.json" | sudo tee "$base/incompatible.json" >/dev/null
+python3 sandbox/smoke_kvm.py --sandbox "$base/ci-run" --config "$base/incompatible.json" --spool "$base/inbox" \
+    --expect-error 'snapshot is incompatible'
+printf 'tamper' | sudo tee -a "$base/snapshots/prepared/vm.state" >/dev/null
+warm --expect-error 'snapshot asset failed SHA-256 verification'

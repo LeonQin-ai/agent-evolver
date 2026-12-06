@@ -1,6 +1,6 @@
 # Firecracker 实验执行器
 
-运行器使用 Rust 启动一次性 Firecracker microVM。通过相同版本的 Jailer 启动 VMM，保留 Firecracker 的默认 seccomp 过滤，禁用管理 API 和虚拟网络设备。Guest 只能接触只读内核、只读根文件系统、固定上限的候选输入盘和固定大小的结果盘。宿主结果进程对候选源码不执行任何命令。 [Firecracker Getting Started](https://github.com/firecracker-microvm/firecracker/blob/main/docs/getting-started.md) [Firecracker Jailer](https://github.com/firecracker-microvm/firecracker/blob/main/docs/jailer.md)
+运行器使用 Rust 启动一次性 Firecracker microVM。通过相同版本的 Jailer 启动 VMM，保留 Firecracker 的默认 seccomp 过滤并禁用虚拟网络设备。冷启动关闭管理 API，快照操作通过宿主的私有 Unix Socket 控制。Guest 只能接触只读内核、只读根文件系统、固定上限的候选输入盘和固定大小的结果盘。宿主结果进程对候选源码不执行任何命令。 [Firecracker Getting Started](https://github.com/firecracker-microvm/firecracker/blob/main/docs/getting-started.md) [Firecracker Jailer](https://github.com/firecracker-microvm/firecracker/blob/main/docs/jailer.md)
 
 ## 安装到执行主机
 
@@ -64,6 +64,19 @@ evolver-sandbox run --config /etc/evolver/sandbox.json --input /srv/evolver/inbo
 
 输入 tar 上限 64 MiB，结果捕获套件 stdout 的前 32 KiB。执行器输出单个 JSON 对象，包含 `status`、`duration_ms` 和 `output_truncated`，成功启动并收到套件结果时还包含 `exit_code` 和 `output`。输出需为 UTF-8，结构化结果消费者应拒绝被截断的数据。退出码 0 对应 `passed`、`failed` 或 `timeout`，退出码 1 表示基础设施或协议错误，退出码 2 表示参数错误。缺少 KVM、配置散列不匹配、无完整 Guest 结果，以及 VMM 异常退出均失败关闭。
 
+## 准备并恢复 S0 MicroVM 快照
+
+使用包含最新版 `guest/evolver-guest` 的可信根镜像，并在宿主配置中增加 `"snapshot_dir":"/srv/evolver/snapshots"`。该目录应采用 root 所有、权限 `0700`，每个执行槽使用独立目录。准备操作只由执行主机上的 root 服务或操作员发起。
+
+```sh
+evolver-sandbox snapshot-prepare --config /etc/evolver/sandbox.json
+evolver-sandbox run --config /etc/evolver/sandbox.json --input /srv/evolver/inbox/candidate.tar
+```
+
+准备阶段启动干净 Guest，等可信 init 就绪后在读取候选之前暂停，创建完整 Firecracker 状态与内存快照并原子封存。恢复前核对宿主引导 ID、Firecracker 和 Jailer 二进制、内核、根镜像、vCPU、内存配置和两个快照文件的 SHA-256。运行器为本次调用创建新的输入与结果盘，领取成功后立即消费快照，并在恢复 Guest 前移除 API Socket 的路径。每次准备只允许一次恢复，以保证不同运行从各自启动的 Guest 获取随机状态。快照目录仅供同一 Linux 主机、同一次启动周期使用，磁盘应预留所配置内存及临时副本的空间。 [Firecracker 快照和随机性要求](https://github.com/firecracker-microvm/firecracker/blob/v1.14.0/docs/snapshotting/snapshot-support.md#snapshot-security-and-uniqueness)
+
+配置 `snapshot_dir` 的槽要求就绪快照。准备命令可在提交前单独运行，每次恢复后重新准备。若文件损坏、配置不兼容或运行时退出，执行器返回错误。过期快照可由宿主操作员清理后重新准备。代码实验的 S1–S5 文件与任务恢复由控制面管理。
+
 ## 验证真实 microVM
 
 在单独的冒烟镜像中安装 `guest/smoke-suite` 到 `/opt/evolver/smoke-suite`，设为 root 所有和 `0755`。把镜像内套件配置设置为 `{"argv":["/opt/evolver/smoke-suite"]}`，并让相应执行槽的服务端配置引用该镜像。使用已授权的提交者账号运行：
@@ -73,7 +86,7 @@ python3 smoke_kvm.py --sandbox /usr/local/libexec/evolver-sandbox-proxy \
   --config /etc/evolver/sandbox-smoke-client.json --spool /srv/evolver/inbox
 ```
 
-该命令通过代理发送最小源码包，验证真实 Guest 中的输入投递、执行身份、根盘只读、数据盘权限和无虚拟网卡。只有检查全部通过才退出 0。
+该命令通过代理发送最小源码包，验证真实 Guest 中的输入投递、执行身份、根盘只读、数据盘权限和无虚拟网卡。`ci_kvm.sh` 还会验证两个独立快照只消费一次、在恢复的 Guest 中读取不同输入，以及不兼容配置和被篡改制品均被拒绝。只有检查全部通过才退出 0。
 
 ## Windows、Linux 和 macOS 接入
 

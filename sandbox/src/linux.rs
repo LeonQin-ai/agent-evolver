@@ -7,11 +7,13 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
+
+mod snapshot;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -30,6 +32,7 @@ struct Config {
     vcpus: u8,
     memory_mib: u32,
     timeout_seconds: u64,
+    snapshot_dir: Option<PathBuf>,
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -95,7 +98,7 @@ fn create_file(path: &Path, mode: u32) -> io::Result<File> {
         .open(path)
 }
 
-fn write_capsule(source: File, target: &Path) -> io::Result<()> {
+fn write_capsule(source: File, target: &Path, fixed_size: bool) -> io::Result<()> {
     let length = source.metadata()?.len();
     if length == 0 || length > INPUT_LIMIT {
         return Err(invalid("input exceeds the 64 MiB staging limit"));
@@ -107,7 +110,7 @@ fn write_capsule(source: File, target: &Path) -> io::Result<()> {
     if written != length {
         return Err(invalid("input changed during staging"));
     }
-    file.set_len((16 + length + 511) & !511)?;
+    file.set_len(if fixed_size { snapshot::INPUT_SIZE } else { (16 + length + 511) & !511 })?;
     Ok(())
 }
 
@@ -140,23 +143,42 @@ fn copy_image(source: &Path, target: &Path, expected: &str, limit: u64) -> io::R
     Ok(())
 }
 
-fn stage(
-    config: &Config, jail: &Path, source: File,
-) -> io::Result<()> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Cold,
+    Prepare,
+    Restore,
+}
+
+fn stage(config: &Config, jail: &Path, mode: Mode, source: Option<File>) -> io::Result<File> {
     fs::create_dir_all(jail)?;
     copy_image(&config.kernel, &jail.join("kernel"), &config.kernel_sha256, 256 << 20)?;
     copy_image(&config.rootfs, &jail.join("rootfs.ext4"), &config.rootfs_sha256, 16 << 30)?;
-    write_capsule(source, &jail.join("input.raw"))?;
-    let result = create_file(&jail.join("result.raw"), 0o600)?;
+    let input_path = jail.join("input.raw");
+    if let Some(source) = source {
+        write_capsule(source, &input_path, mode == Mode::Restore)?;
+    } else {
+        create_file(&input_path, 0o444)?.set_len(snapshot::INPUT_SIZE)?;
+    }
+    let result_path = jail.join("result.raw");
+    let result = OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(result_path)?;
     result.set_len(RESULT_SIZE as u64)?;
     // SAFETY: the descriptor references our newly created file.
     if unsafe { libc::fchown(result.as_raw_fd(), config.vmm_uid, config.vmm_gid) } != 0 {
         return Err(io::Error::last_os_error());
     }
+    // Hold the descriptor before the VMM can replace result.raw in its jail.
+    if mode == Mode::Restore {
+        return Ok(result);
+    }
+    let mut args = "root=/dev/vda ro reboot=k panic=1 random.trust_cpu=on 8250.nr_uarts=0 init=/usr/local/libexec/evolver-guest".to_owned();
+    if mode == Mode::Prepare {
+        args.push_str(" evolver.snapshot=1");
+    }
     let data = json!({
         "boot-source": {
             "kernel_image_path": "/kernel",
-            "boot_args": "root=/dev/vda ro reboot=k panic=1 random.trust_cpu=on 8250.nr_uarts=0 init=/usr/local/libexec/evolver-guest",
+            "boot_args": args,
         },
         "drives": [
             {"drive_id":"rootfs","path_on_host":"/rootfs.ext4","is_root_device":true,"is_read_only":true},
@@ -171,14 +193,25 @@ fn stage(
         "network-interfaces": [],
     });
     serde_json::to_writer(create_file(&jail.join("vm.json"), 0o444)?, &data)?;
-    Ok(())
+    Ok(result)
 }
 
 pub fn run(config_path: &Path, input: &Path) -> Result<GuestResult, String> {
     run_vm(config_path, input).map_err(|err| err.to_string())
 }
 
-fn run_vm(config_path: &Path, input: &Path) -> io::Result<GuestResult> {
+pub fn prepare(config_path: &Path) -> Result<(), String> {
+    prepare_snapshot(config_path).map_err(|err| err.to_string())
+}
+
+struct Operator {
+    config: Config,
+    jailer: PathBuf,
+    firecracker: PathBuf,
+    jail_base: PathBuf,
+}
+
+fn operator(config_path: &Path) -> io::Result<Operator> {
     // SAFETY: getuid/geteuid do not access memory or modify state.
     if unsafe { libc::getuid() != 0 || libc::geteuid() != 0 } {
         return Err(invalid("run the jailer adapter through a trusted root-owned service"));
@@ -201,48 +234,125 @@ fn run_vm(config_path: &Path, input: &Path) -> io::Result<GuestResult> {
     let jailer = trusted_path(&config.jailer, false)?;
     let firecracker = trusted_path(&config.firecracker, false)?;
     let jail_base = trusted_path(&config.jail_base, true)?;
-    let source = capsule_open(&config, input)?;
-    let slot = OpenOptions::new().read(true).write(true).create(true)
-        .mode(0o600).custom_flags(libc::O_NOFOLLOW).open(jail_base.join(".slot.lock"))?;
-    // SAFETY: the lock is held on a descriptor in the protected jail base.
-    if unsafe { libc::flock(slot.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+    Ok(Operator { config, jailer, firecracker, jail_base })
+}
+
+fn lock(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new().read(true).write(true).create(true)
+        .mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
+    let info = file.metadata()?;
+    if !info.is_file() || info.uid() != 0 || info.nlink() != 1 || info.mode() & 0o077 != 0 {
+        return Err(invalid("lock must be a private root-owned file"));
+    }
+    // SAFETY: the lock is held on a descriptor in a protected directory.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         return Err(invalid("sandbox slot is busy or unavailable"));
     }
-    let base = tempfile::Builder::new().prefix("vm-").tempdir_in(jail_base)?;
-    let executable = firecracker.file_name().ok_or_else(|| invalid("invalid Firecracker filename"))?;
+    Ok(file)
+}
+
+struct Vm(Child);
+
+impl Drop for Vm {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn jail_root(base: &Path, operator: &Operator) -> io::Result<PathBuf> {
+    let executable = operator.firecracker.file_name().ok_or_else(|| invalid("invalid Firecracker filename"))?;
+    Ok(base.join(executable).join("evolver").join("root"))
+}
+
+fn launch(operator: &Operator, base: &Path, stderr: &Path, mode: Mode) -> io::Result<Vm> {
+    let config = &operator.config;
     let id = "evolver";
-    let jail = base.path().join(executable).join(id).join("root");
-    stage(&config, &jail, source)?;
-    let result_path = jail.join("result.raw");
-    // Open the real backing file before the VMM starts. Never follow any
-    // replacement path written in the jail by a compromised VMM.
-    let mut result_file = File::open(result_path)?;
-    let stderr_path = base.path().join("jailer.log");
-    let stderr = create_file(&stderr_path, 0o600)?;
-    let mut child = Command::new(jailer)
-        .env_clear()
+    let args = match mode {
+        Mode::Cold => &["--no-api", "--config-file", "/vm.json"][..],
+        Mode::Prepare => &["--api-sock", "/api.sock", "--config-file", "/vm.json"],
+        Mode::Restore => &["--api-sock", "/api.sock"],
+    };
+    let max_file = if mode == Mode::Prepare { u64::from(config.memory_mib) << 20 } else { 1 << 20 };
+    let child = Command::new(&operator.jailer).env_clear()
         .arg("--id").arg(id)
-        .arg("--exec-file").arg(&firecracker)
-        .arg("--chroot-base-dir").arg(base.path())
+        .arg("--exec-file").arg(&operator.firecracker)
+        .arg("--chroot-base-dir").arg(base)
         .arg("--uid").arg(config.vmm_uid.to_string())
         .arg("--gid").arg(config.vmm_gid.to_string())
         .arg("--cgroup-version").arg("2")
         .arg("--resource-limit").arg("no-file=128")
-        .arg("--resource-limit").arg("fsize=1048576")
-        .args(["--", "--no-api", "--config-file", "/vm.json"])
-        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(stderr)
+        .arg("--resource-limit").arg(format!("fsize={max_file}"))
+        .arg("--").args(args)
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(create_file(stderr, 0o600)?)
         .spawn()?;
-    let timeout = Duration::from_secs(config.timeout_seconds);
-    let clock = Instant::now();
+    Ok(Vm(child))
+}
+
+fn vm_error(exit_status: ExitStatus, log: &Path) -> io::Error {
+    let mut details = Vec::new();
+    if let Ok(log) = File::open(log) {
+        let _ = log.take(1536).read_to_end(&mut details);
+    }
+    io::Error::other(format!("Firecracker exited with {exit_status}: {}", String::from_utf8_lossy(&details).trim()))
+}
+
+fn prepare_snapshot(config_path: &Path) -> io::Result<()> {
+    let operator = operator(config_path)?;
+    let store = snapshot::Store::open(&operator)?;
+    let _slot = lock(&operator.jail_base.join(".slot.lock"))?;
+    let _store_lock = store.lock()?;
+    store.require_empty()?;
+    let base = tempfile::Builder::new().prefix("vm-").tempdir_in(&operator.jail_base)?;
+    let jail = jail_root(base.path(), &operator)?;
+    let result = stage(&operator.config, &jail, Mode::Prepare, None)?;
+    let log = base.path().join("jailer.log");
+    let mut vm = launch(&operator, base.path(), &log, Mode::Prepare)?;
+    let deadline = Instant::now() + Duration::from_secs(operator.config.timeout_seconds);
+    let mut marker = [0; 8];
+    loop {
+        result.read_exact_at(&mut marker, 0)?;
+        if &marker == snapshot::GUEST_READY {
+            break;
+        }
+        if let Some(status) = vm.0.try_wait()? {
+            return Err(vm_error(status, &log));
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::other("trusted guest did not reach the S0 barrier"));
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    snapshot::create(&operator, &jail, &mut vm, &log, deadline)?;
+    drop(vm);
+    store.seal(&operator, &jail)
+}
+
+fn run_vm(config_path: &Path, input: &Path) -> io::Result<GuestResult> {
+    let operator = operator(config_path)?;
+    let config = &operator.config;
+    let source = capsule_open(config, input)?;
+    let _slot = lock(&operator.jail_base.join(".slot.lock"))?;
+    let base = tempfile::Builder::new().prefix("vm-").tempdir_in(&operator.jail_base)?;
+    let jail = jail_root(base.path(), &operator)?;
+    let mode = if config.snapshot_dir.is_some() { Mode::Restore } else { Mode::Cold };
+    let mut result_file = stage(config, &jail, mode, Some(source))?;
+    if mode == Mode::Restore {
+        snapshot::Store::open(&operator)?.consume_into(&operator, &jail)?;
+    }
+    let log = base.path().join("jailer.log");
+    let mut vm = launch(&operator, base.path(), &log, mode)?;
+    let deadline = Instant::now() + Duration::from_secs(config.timeout_seconds);
+    if mode == Mode::Restore {
+        snapshot::restore(&operator, &jail, &mut vm, &log, &result_file, deadline)?;
+    }
     let exited = loop {
-        match child.try_wait() {
+        match vm.0.try_wait() {
             Ok(Some(status)) => break Some(status),
-            Ok(None) if clock.elapsed() < timeout => {
+            Ok(None) if Instant::now() < deadline => {
                 thread::sleep(Duration::from_millis(20));
             }
             outcome => {
-                let _ = child.kill();
-                child.wait()?;
                 let _ = outcome?;
                 break None;
             }
@@ -258,14 +368,7 @@ fn run_vm(config_path: &Path, input: &Path) -> io::Result<GuestResult> {
         });
     };
     if !exit_status.success() {
-        let mut details = Vec::new();
-        if let Ok(log) = File::open(stderr_path) {
-            let _ = log.take(1536).read_to_end(&mut details);
-        }
-        return Err(io::Error::other(format!(
-            "Firecracker exited with {exit_status}: {}",
-            String::from_utf8_lossy(&details).trim()
-        )));
+        return Err(vm_error(exit_status, &log));
     }
     let mut data = vec![0; RESULT_SIZE];
     result_file.read_exact(&mut data)?;

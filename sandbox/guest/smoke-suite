@@ -3,6 +3,7 @@
 
 import json
 import os
+import re
 from pathlib import Path
 
 
@@ -28,15 +29,16 @@ def main():
         entry[1] == "/" and "ro" in entry[3].split(",")
         for entry in map(str.split, mounts)
     )
+    fixture = re.fullmatch(rb"agent-evolver sandbox smoke ([a-z0-9-]{1,40})\n", Path("smoke.txt").read_bytes())
     checks = {
-        "input_delivered": Path("smoke.txt").read_bytes() == b"agent-evolver sandbox smoke\n",
+        "input_delivered": fixture is not None,
         "unprivileged": os.geteuid() == 65534 and os.getegid() == 65534,
         "root_readonly": root_readonly,
         "result_disk_protected": inaccessible("/dev/vdc"),
         "input_disk_protected": inaccessible("/dev/vdb"),
         "no_guest_nic": interfaces == {"lo"},
     }
-    print(json.dumps(checks, sort_keys=True, separators=(",", ":")))
+    print(json.dumps({**checks, "marker": fixture[1].decode("ascii") if fixture else ""}, sort_keys=True, separators=(",", ":")))
     return 0 if all(checks.values()) else 1
 
 
