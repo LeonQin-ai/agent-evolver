@@ -75,7 +75,7 @@ evolver-sandbox run --config /etc/evolver/sandbox.json --input /srv/evolver/inbo
 
 准备阶段启动干净 Guest，等可信 init 就绪后在读取候选之前暂停，创建完整 Firecracker 状态与内存快照并原子封存。恢复前核对宿主引导 ID、Firecracker 和 Jailer 二进制、内核、根镜像、vCPU、内存配置和两个快照文件的 SHA-256。运行器为本次调用创建新的输入与结果盘，领取成功后立即消费快照，并在恢复 Guest 前移除 API Socket 的路径。每次准备只允许一次恢复，以保证不同运行从各自启动的 Guest 获取随机状态。快照目录仅供同一 Linux 主机、同一次启动周期使用，磁盘应预留所配置内存及临时副本的空间。 [Firecracker 快照和随机性要求](https://github.com/firecracker-microvm/firecracker/blob/v1.14.0/docs/snapshotting/snapshot-support.md#snapshot-security-and-uniqueness)
 
-配置 `snapshot_dir` 的槽要求就绪快照。准备命令可在提交前单独运行，每次恢复后重新准备。若文件损坏、配置不兼容或运行时退出，执行器返回错误。过期快照可由宿主操作员清理后重新准备。代码实验的 S1–S5 文件与任务恢复由控制面管理。
+配置 `snapshot_dir` 的槽默认要求已准备的快照。连续执行基线和候选验证时，可显式设为 `"snapshot_prepare_on_demand":true`，让执行器在快照缺失时自动准备全新的 Guest。准备、校验和执行共用该次沙箱请求的时限。若现有快照损坏、配置不兼容或运行时退出，执行器返回错误。过期快照可由宿主操作员清理后重新准备。代码实验的 S1–S5 文件与任务恢复由控制面管理。
 
 ## 验证真实 microVM
 

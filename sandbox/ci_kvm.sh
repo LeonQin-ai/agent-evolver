@@ -77,9 +77,16 @@ warm --marker warm-first
 warm --expect-error 'no prepared S0 snapshot is available'
 sudo "$base/runner" snapshot-prepare --config "$base/snapshot.json"
 warm --marker warm-second
+sed '/"snapshot_dir"/a\  "snapshot_prepare_on_demand": true,' "$base/snapshot.json" | sudo tee "$base/on-demand.json" >/dev/null
+on_demand() {
+    python3 sandbox/smoke_kvm.py --sandbox "$base/ci-run" --config "$base/on-demand.json" --spool "$base/inbox" "$@"
+}
+on_demand --marker auto-first
+on_demand --marker auto-second
 sudo "$base/runner" snapshot-prepare --config "$base/snapshot.json"
 sed 's/"memory_mib": 512/"memory_mib": 1024/' "$base/snapshot.json" | sudo tee "$base/incompatible.json" >/dev/null
 python3 sandbox/smoke_kvm.py --sandbox "$base/ci-run" --config "$base/incompatible.json" --spool "$base/inbox" \
     --expect-error 'snapshot is incompatible'
 printf 'tamper' | sudo tee -a "$base/snapshots/prepared/vm.state" >/dev/null
 warm --expect-error 'snapshot asset failed SHA-256 verification'
+on_demand --expect-error 'snapshot asset failed SHA-256 verification'

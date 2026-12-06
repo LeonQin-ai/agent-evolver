@@ -1,4 +1,4 @@
-use super::{create_file, invalid, lock, trusted_path, vm_error, Operator, Vm};
+use super::{create_file, invalid, lock, private_tempdir, trusted_path, vm_error, Operator, Vm};
 use crate::{INPUT_LIMIT, RESULT_SIZE};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -91,16 +91,23 @@ impl Store {
     }
 
     pub(super) fn require_empty(&self) -> io::Result<()> {
+        if self.has_prepared()? {
+            return Err(invalid("a prepared snapshot already exists"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn has_prepared(&self) -> io::Result<bool> {
         match fs::symlink_metadata(self.0.join(READY)) {
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(err) => Err(err),
-            Ok(_) => Err(invalid("a prepared snapshot already exists")),
+            Ok(_) => Ok(true),
         }
     }
 
     pub(super) fn seal(&self, host: &Operator, jail: &Path) -> io::Result<()> {
         let identity = Identity::new(host)?;
-        let sealed = tempfile::Builder::new().prefix("sealing-").tempdir_in(&self.0)?;
+        let sealed = private_tempdir(&self.0, "sealing-")?;
         let memory = self.seal_asset(host.config.vmm_uid, jail, sealed.path(), MEMORY, identity.memory_bytes())?;
         if memory.bytes != identity.memory_bytes() {
             return Err(invalid("Firecracker snapshot memory length is inconsistent"));
@@ -121,7 +128,6 @@ impl Store {
     }
 
     pub(super) fn consume_into(&self, host: &Operator, jail: &Path) -> io::Result<()> {
-        let _lock = self.lock()?;
         let prepared = self.0.join(READY);
         let info = fs::symlink_metadata(&prepared).map_err(|err| {
             if err.kind() == io::ErrorKind::NotFound {
@@ -150,7 +156,7 @@ impl Store {
         }
         // Commit the one-time claim before any candidate runs. A crash after
         // this rename cannot promote the claimed snapshot back to prepared.
-        let claimed = tempfile::Builder::new().prefix("consumed-").tempdir_in(&self.0)?;
+        let claimed = private_tempdir(&self.0, "consumed-")?;
         fs::rename(&prepared, claimed.path().join(READY))?;
         File::open(claimed.path())?.sync_all()?;
         File::open(&self.0)?.sync_all()

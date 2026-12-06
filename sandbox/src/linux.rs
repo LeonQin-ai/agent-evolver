@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
@@ -33,6 +33,8 @@ struct Config {
     memory_mib: u32,
     timeout_seconds: u64,
     snapshot_dir: Option<PathBuf>,
+    #[serde(default)]
+    snapshot_prepare_on_demand: bool,
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -96,6 +98,13 @@ fn create_file(path: &Path, mode: u32) -> io::Result<File> {
         .create_new(true)
         .mode(mode)
         .open(path)
+}
+
+fn private_tempdir(parent: &Path, prefix: &str) -> io::Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(parent)
 }
 
 fn write_capsule(source: File, target: &Path, fixed_size: bool) -> io::Result<()> {
@@ -231,6 +240,9 @@ fn operator(config_path: &Path) -> io::Result<Operator> {
     {
         return Err(invalid("invalid guest resources or service identities"));
     }
+    if config.snapshot_prepare_on_demand && config.snapshot_dir.is_none() {
+        return Err(invalid("snapshot_prepare_on_demand requires snapshot_dir"));
+    }
     let jailer = trusted_path(&config.jailer, false)?;
     let firecracker = trusted_path(&config.firecracker, false)?;
     let jail_base = trusted_path(&config.jail_base, true)?;
@@ -302,13 +314,20 @@ fn prepare_snapshot(config_path: &Path) -> io::Result<()> {
     let store = snapshot::Store::open(&operator)?;
     let _slot = lock(&operator.jail_base.join(".slot.lock"))?;
     let _store_lock = store.lock()?;
+    let deadline = Instant::now() + Duration::from_secs(operator.config.timeout_seconds);
+    prepare_in_slot(&operator, &store, deadline)
+}
+
+fn prepare_in_slot(operator: &Operator, store: &snapshot::Store, deadline: Instant) -> io::Result<()> {
     store.require_empty()?;
-    let base = tempfile::Builder::new().prefix("vm-").tempdir_in(&operator.jail_base)?;
-    let jail = jail_root(base.path(), &operator)?;
+    let base = private_tempdir(&operator.jail_base, "vm-")?;
+    let jail = jail_root(base.path(), operator)?;
     let result = stage(&operator.config, &jail, Mode::Prepare, None)?;
     let log = base.path().join("jailer.log");
-    let mut vm = launch(&operator, base.path(), &log, Mode::Prepare)?;
-    let deadline = Instant::now() + Duration::from_secs(operator.config.timeout_seconds);
+    if Instant::now() >= deadline {
+        return Err(io::Error::other("snapshot staging consumed the execution time limit"));
+    }
+    let mut vm = launch(operator, base.path(), &log, Mode::Prepare)?;
     let mut marker = [0; 8];
     loop {
         result.read_exact_at(&mut marker, 0)?;
@@ -323,9 +342,9 @@ fn prepare_snapshot(config_path: &Path) -> io::Result<()> {
         }
         thread::sleep(Duration::from_millis(20));
     }
-    snapshot::create(&operator, &jail, &mut vm, &log, deadline)?;
+    snapshot::create(operator, &jail, &mut vm, &log, deadline)?;
     drop(vm);
-    store.seal(&operator, &jail)
+    store.seal(operator, &jail)
 }
 
 fn run_vm(config_path: &Path, input: &Path) -> io::Result<GuestResult> {
@@ -333,16 +352,35 @@ fn run_vm(config_path: &Path, input: &Path) -> io::Result<GuestResult> {
     let config = &operator.config;
     let source = capsule_open(config, input)?;
     let _slot = lock(&operator.jail_base.join(".slot.lock"))?;
-    let base = tempfile::Builder::new().prefix("vm-").tempdir_in(&operator.jail_base)?;
-    let jail = jail_root(base.path(), &operator)?;
-    let mode = if config.snapshot_dir.is_some() { Mode::Restore } else { Mode::Cold };
-    let mut result_file = stage(config, &jail, mode, Some(source))?;
-    if mode == Mode::Restore {
-        snapshot::Store::open(&operator)?.consume_into(&operator, &jail)?;
+    let timeout = Duration::from_secs(config.timeout_seconds);
+    let deadline = Instant::now() + timeout;
+    let store = config.snapshot_dir.as_ref().map(|_| snapshot::Store::open(&operator)).transpose()?;
+    let store_lock = store.as_ref().map(snapshot::Store::lock).transpose()?;
+    if let Some(store) = &store {
+        if !store.has_prepared()? {
+            if !config.snapshot_prepare_on_demand {
+                return Err(invalid("no prepared S0 snapshot is available"));
+            }
+            prepare_in_slot(&operator, store, deadline)?;
+        }
     }
+    let base = private_tempdir(&operator.jail_base, "vm-")?;
+    let jail = jail_root(base.path(), &operator)?;
+    let mode = if store.is_some() { Mode::Restore } else { Mode::Cold };
+    let mut result_file = stage(config, &jail, mode, Some(source))?;
+    if let Some(store) = &store {
+        if Instant::now() >= deadline {
+            return Err(io::Error::other("snapshot staging consumed the execution time limit"));
+        }
+        store.consume_into(&operator, &jail)?;
+    }
+    drop(store_lock);
     let log = base.path().join("jailer.log");
+    let deadline = if mode == Mode::Restore { deadline } else { Instant::now() + timeout };
+    if Instant::now() >= deadline {
+        return Err(io::Error::other("snapshot verification consumed the execution time limit"));
+    }
     let mut vm = launch(&operator, base.path(), &log, mode)?;
-    let deadline = Instant::now() + Duration::from_secs(config.timeout_seconds);
     if mode == Mode::Restore {
         snapshot::restore(&operator, &jail, &mut vm, &log, &result_file, deadline)?;
     }
