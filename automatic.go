@@ -30,11 +30,14 @@ type automaticResearch struct {
 }
 
 type researchJob struct {
-	ID       int64
-	RunID    int64
-	Attempt  int
-	Category string
-	Signal   *performanceSignal
+	ID            int64
+	RunID         int64
+	Attempt       int
+	Category      string
+	Signal        *performanceSignal
+	MaxCandidates int
+	Deadline      time.Time
+	ClaimedAt     time.Time
 }
 
 type performanceSignal struct {
@@ -69,6 +72,7 @@ const enqueuePerformanceResearch = `INSERT INTO evolution_research_job(run_id,ca
 		ORDER BY current_p95_ms-historical_p95_ms DESC,source LIMIT 1
 	) chosen
 	WHERE r.trigger_key LIKE 'daily:%' AND r.completed_at IS NOT NULL AND r.created_at>=now()-interval '24 hours'
+	AND r.budget_deadline>clock_timestamp()
 	AND NOT EXISTS (SELECT 1 FROM evolution_research_job j WHERE j.run_id=r.id)
 	ON CONFLICT(run_id) DO NOTHING`
 
@@ -121,23 +125,35 @@ func (a automaticResearch) claim(ctx context.Context) (researchJob, error) {
             ) focus
             WHERE r.trigger_key LIKE 'daily:%' AND r.completed_at IS NOT NULL
               AND r.created_at>=now()-interval '24 hours'
+              AND r.budget_deadline>clock_timestamp()
             ON CONFLICT (run_id) DO NOTHING`)
 		if err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, `UPDATE evolution_research_job SET state='failed', error='worker lease expired twice', lease_until=NULL
-            WHERE state='running' AND attempts>=2 AND lease_until<=now()`)
+		_, err = tx.Exec(ctx, `WITH expired AS (
+			SELECT j.id,CASE WHEN r.budget_deadline<=clock_timestamp() THEN 'budget_deadline' ELSE 'worker lease expired twice' END AS reason
+			FROM evolution_research_job j JOIN evolution_run r ON r.id=j.run_id
+			WHERE j.state IN ('pending','running') AND (r.budget_deadline<=clock_timestamp() OR
+				(j.state='running' AND j.attempts>=2 AND j.lease_until<=clock_timestamp()))
+			ORDER BY j.id LIMIT 20 FOR NO KEY UPDATE OF j SKIP LOCKED
+		) UPDATE evolution_research_job j SET state='failed',error=expired.reason,lease_until=NULL
+		FROM expired WHERE j.id=expired.id`)
 		if err != nil {
 			return err
 		}
 		err = tx.QueryRow(ctx, `WITH eligible AS (
-            SELECT id FROM evolution_research_job WHERE state='pending' OR
-                (state='running' AND attempts<2 AND lease_until<=now())
-            ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1
-        ) UPDATE evolution_research_job j SET state='running', attempts=attempts+1,
-            lease_until=now()+interval '80 minutes'
-		  FROM eligible WHERE j.id=eligible.id RETURNING j.id,j.run_id,j.attempts,j.category,j.performance_signal`).
-			Scan(&job.ID, &job.RunID, &job.Attempt, &job.Category, &job.Signal)
+			SELECT j.id,r.budget_max_candidates,r.budget_deadline
+			FROM evolution_research_job j JOIN evolution_run r ON r.id=j.run_id
+			WHERE r.budget_deadline>clock_timestamp() AND
+				(j.state='pending' OR (j.state='running' AND j.attempts<2 AND j.lease_until<=clock_timestamp()
+					AND (j.sandbox_reserved_until IS NULL OR j.sandbox_reserved_until<=clock_timestamp())))
+			ORDER BY j.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
+		) UPDATE evolution_research_job j SET state='running',attempts=attempts+1,
+			lease_until=LEAST(clock_timestamp()+interval '80 minutes',eligible.budget_deadline)
+		FROM eligible WHERE j.id=eligible.id
+		RETURNING j.id,j.run_id,j.attempts,j.category,j.performance_signal,
+			eligible.budget_max_candidates,eligible.budget_deadline,clock_timestamp()`).
+			Scan(&job.ID, &job.RunID, &job.Attempt, &job.Category, &job.Signal, &job.MaxCandidates, &job.Deadline, &job.ClaimedAt)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		}
@@ -171,7 +187,7 @@ func (a automaticResearch) work(ctx context.Context) {
 }
 
 func (a automaticResearch) runJob(parent context.Context, job researchJob) {
-	ctx, cancel := context.WithTimeout(parent, 70*time.Minute)
+	ctx, cancel := context.WithTimeout(parent, min(70*time.Minute, job.Deadline.Sub(job.ClaimedAt)))
 	defer cancel()
 	progress := func(stage, event string) {
 		call, done := context.WithTimeout(parent, 5*time.Second)
@@ -186,13 +202,27 @@ func (a automaticResearch) runJob(parent context.Context, job researchJob) {
 			job.RunID, s.CurrentP95MS, s.CurrentN, s.HistoricalP95MS, s.HistoricalN)
 	}
 	progress("research_plan", "started")
-	plan, root, resume, err := a.planJob(ctx, job, objective)
+	var plan researchPlan
+	var root string
+	var resume bool
+	scope, err := a.memoryScope()
+	if err == nil {
+		plan, root, resume, err = a.planJob(ctx, job, objective, scope)
+	}
+	if err == nil {
+		err = a.reserveCandidatePlan(ctx, job, plan)
+	}
 	var selected *string
+	var finding *researchFinding
 	if err == nil {
 		progress("research_plan", "completed")
 		progress("experiment", "started")
 		var report trialReport
-		report, err = a.trial.runCheckpointedExperiment(ctx, plan, root, resume)
+		experimentCtx := withSandboxBudget(ctx, func(call context.Context, bytes int64) (func() error, error) {
+			return a.reserveSandbox(call, job, bytes)
+		})
+		report, err = a.trial.runCheckpointedExperiment(experimentCtx, plan, root, resume)
+		finding = report.measuredFinding
 		if err == nil && a.research.Architecture {
 			err = recordArchitectureDecision(root, plan, report)
 		}
@@ -216,14 +246,42 @@ func (a automaticResearch) runJob(parent context.Context, job researchJob) {
 		diagnostic = "research or experiment failed; see control-plane log and retained evidence"
 		log.Printf("automatic research job %d: %v", job.ID, err)
 	}
-	if _, err := a.db.Exec(save, `UPDATE evolution_research_job SET state=$3, lease_until=NULL, error=NULLIF($4,''),
-        artifact_path=$5, selected=$6 WHERE id=$1 AND attempts=$2 AND state='running'`,
-		job.ID, job.Attempt, phase, diagnostic, root, selected); err != nil {
+	if errors.Is(err, errRunBudget) {
+		diagnostic = "budget_exhausted"
+	}
+	if err := a.finishJob(save, job, phase, diagnostic, root, selected, scope, finding); err != nil {
 		log.Printf("finish automatic research job %d: %v", job.ID, err)
 	}
 }
 
-func (a automaticResearch) planJob(ctx context.Context, job researchJob, objective string) (researchPlan, string, bool, error) {
+func (a automaticResearch) finishJob(ctx context.Context, job researchJob, phase, diagnostic, root string,
+	selected *string, scope string, finding *researchFinding,
+) error {
+	return pgx.BeginFunc(ctx, a.db, func(tx pgx.Tx) error {
+		var state string
+		err := tx.QueryRow(ctx, `UPDATE evolution_research_job j SET
+			state=CASE WHEN r.budget_deadline<=statement_timestamp() THEN 'failed' ELSE $3 END,lease_until=NULL,
+			error=CASE WHEN r.budget_deadline<=statement_timestamp() THEN 'budget_deadline' ELSE NULLIF($4,'') END,
+			artifact_path=$5,selected=CASE WHEN r.budget_deadline>statement_timestamp() AND $3='completed' THEN $6 END
+			FROM evolution_run r WHERE j.id=$1 AND j.attempts=$2 AND j.state='running' AND r.id=j.run_id
+			RETURNING j.state`, job.ID, job.Attempt, phase, diagnostic, root, selected).Scan(&state)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil || state != "completed" || finding == nil {
+			return err
+		}
+		data, err := json.Marshal(finding)
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `INSERT INTO evolution_research_memory(run_id,scope_sha256,evaluation_sha256,finding)
+			VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING`, job.RunID, scope, finding.EvaluationSHA256, data)
+		return err
+	})
+}
+
+func (a automaticResearch) planJob(ctx context.Context, job researchJob, objective, scope string) (researchPlan, string, bool, error) {
 	root := filepath.Join(a.settings.ArtifactRoot, fmt.Sprintf("run-%d-attempt-%d", job.RunID, job.Attempt))
 	if job.Attempt > 1 {
 		previous := filepath.Join(a.settings.ArtifactRoot, fmt.Sprintf("run-%d-attempt-%d", job.RunID, job.Attempt-1))
@@ -244,7 +302,14 @@ func (a automaticResearch) planJob(ctx context.Context, job researchJob, objecti
 	}
 	planCtx, stop := context.WithTimeout(ctx, 2*time.Minute)
 	defer stop()
-	plan, err := a.research.plan(planCtx, a.trial, objective, a.token)
+	planner := a.research
+	planner.candidateLimit = job.MaxCandidates
+	findings, err := a.priorResearchFindings(planCtx, job.RunID, scope)
+	if err != nil {
+		return researchPlan{}, root, false, err
+	}
+	planner.priorFindings = findings
+	plan, err := planner.plan(planCtx, a.trial, objective, a.token)
 	return plan, root, false, err
 }
 

@@ -104,6 +104,14 @@ Invoke-RestMethod -Method Post "$base/v1/releases/rollback" -Headers $operator -
 
 `expected` 是调用者观察到的当前活动版本 ID。首次激活用空字符串。每次切换到已有制品时都会验证签名。发布操作员可通过 `GET /v1/releases/events` 查看最近 100 条切换记录。`POST /v1/capabilities/retry-eligibility` 返回活动能力的重试决策。设置 Light Agent 的 `LIGHT_AGENT_EVOLVER_RETRY_URL=http://127.0.0.1:8085` 并激活 `tool` 类策略后，原生文件读取可在特定瞬时错误时对同一个已验证的句柄重试一次。回退活动策略会立即影响后续决策。
 
+## 自动学习本地工作流
+
+配置发布签名种子、操作员令牌、`EVOLVER_WORKFLOW_TRAINING_TOKEN` 和 `EVOLVER_WORKFLOW_HOLDOUT_TOKEN`。训练与留出验证各使用独立凭据。由操作员使用 `PUT /v1/workflows/{name}` 提交 `{"confirm":true}`，启用指定名称的学习。样本使用 `POST /v1/evidence/workflows/{name}/training` 或 `.../holdout` 提交 `id`、`input` 和 `expected`。使用获准录入的样本，每项输入和期望值上限为 1024 字节。相同输入只能出现在一组样本中。
+
+每日任务从训练样本拟合最多两步的文本工作流，支持大小写与空白规范化、slug、JSON 压缩与字段提取、CSV 列提取。至少四条训练样本和四条新留出样本参与首次评估。候选在独立回放中全部匹配且得分超过当前版本才签名生效。当新的独立回放显示当前版本最多匹配一半，系统回滚并暂停后续晋升。`GET /v1/workflows/{name}/reviews` 查看审计，`/rollback` 和 `/resume` 使用 `expected_generation` 管理单个能力。
+
+Light Agent 设置 `LIGHT_AGENT_EVOLVER_WORKFLOW_URL` 指向本机控制面后，`evolved_workflow` 工具可运行已发布的工作流并返回版本 ID。工具只处理调用提供的文本。能力清单通过 `GET /v1/workflows/{name}/versions/{id}` 提供带签名的 Skill、Tool、Prompt 和步骤。运行 `examples/learned_workflow_demo.py --help` 可查看原生聊天的验收参数。`--deepseek` 从进程环境读取 `DEEPSEEK_API_KEY` 并使用官方 `deepseek-flash`，`--desktop-source` 在 Windows 隔离配置下打开原生桌面。验收报告只记录模型名称、任务结果和发布证据。
+
 ## 在线调整发现策略
 
 在生产者和 Evolver 之间配置独立的 `EVOLVER_EVIDENCE_TOKEN`，由受信回放服务通过 `POST /v1/evidence/traces` 提交成对证据。普通轨迹及 Light Agent 自动上报的数据仍可用于候选评估。策略晋升使用独立的、未消费的认证证据。控制面比较允许的阈值 2、3、5，要求至少八条受策略影响的样本、净恢复收益至少三条，并保持基线的已恢复案例。晋升事务提交后，新运行开始使用新版本，已有运行遵守创建时固定的版本。
@@ -214,6 +222,10 @@ agent-evolver experiment -config trial.json -plan plan.json -out trial-result
 
 需要每日自动提交代码实验时，将 `EVOLVER_AUTOMATIC_RESEARCH` 指向包含 `trial_config`、`research_config` 和 `artifact_root` 三个绝对路径的 JSON。每日 DAG 完成后，从证据最多的故障类别创建一个研究任务，任务通过 PostgreSQL 租约恢复。操作员可查询 `GET /v1/runs/{id}/research-job`；自动实验产物仍走独立签字和发布。
 
+控制面在创建进化运行时把预算写入 PostgreSQL。可用 `EVOLVER_RUN_MAX_SECONDS` 设置从入队起计算的期限（默认 14,400 秒），也可用 `EVOLVER_RUN_MAX_CANDIDATES`、`EVOLVER_RUN_MAX_SANDBOXES` 和 `EVOLVER_RUN_MAX_ARCHIVE_BYTES` 限制代码候选版本、Sandbox 派发次数和派发归档总字节数（默认 3 个、8 次和 512 MiB）。同一运行至多有一个实验在途。重新领租约时已派发的 Sandbox 仍计入预算，复用已验证的检查点和相同候选计划沿用原有计数。运行进度和每日归档包含预算及已用额度。
+
+自动研究会保留已完成实验的评测摘要。后续请求在同一仓库、研究服务和评测配置下最多携带六条已检查的 `prior_findings`。摘要只含评测和套件摘要、候选数量，以及选中候选的延迟、恢复率和回归率。控制面将原始摘要随计划和架构决策记录固化，发布仍需独立审批。
+
 同一来源的新旧任务时间窗均有至少 20 条耗时样本且 p95 明显恶化时，自动研究可生成带实际样本数的性能目标。研究接口还会收到固定提交上批准文件的 Go/C11 静态索引。可在研究配置中启用 `architecture: true`，要求至少两个可比较原型。自动实验会把候选、基线、评测摘要和来源写入 `architecture-decision.json`，候选仍需独立审批。
 
 实验在 `checkpoints/` 按 S0–S5 写入摘要链，用于恢复输入、基线、补丁、沙箱测量、评测及报告。手动恢复使用相同参数加 `-resume`。配置、评测器或制品摘要不匹配时停止恢复。该记录恢复的是实验阶段和测量文件，MicroVM 内存和运行中进程保持独立。
@@ -241,4 +253,4 @@ python -B -m unittest discover -s evaluation -v
 
 Go 集成测试使用 PostgreSQL 和本地测试服务验证调度、Memory OS 投递、能力发布、候选实验协议、独立审批、验签、策略晋升和灰度回滚。Rust、Linux guest 和真实平台验证见各模块说明。外部研究服务、正式 Guest 镜像、实际平台遥测和在线 Light Agent 由部署环境提供。
 
-GitHub Actions 的 `Go supply chain` 作业在 Linux 上独立构建并逐字节比较四个 Go 程序，核对二进制内的提交号，并归档 SHA-256、SPDX SBOM 和 `govulncheck` 报告。扫描发现可达漏洞时作业失败，报告仍可下载。
+GitHub Actions 的 `Go supply chain` 作业在 Linux 上独立构建并逐字节比较控制面及部署工具，核对二进制内的提交号，并归档 SHA-256、SPDX SBOM 和 `govulncheck` 报告。扫描发现可达漏洞时作业失败，报告仍可下载。

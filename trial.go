@@ -37,11 +37,12 @@ type sourceProposal struct {
 }
 
 type researchPlan struct {
-	Schema       int              `json:"schema"`
-	Commit       string           `json:"commit"`
-	Objective    string           `json:"objective"`
-	References   []string         `json:"references"`
-	Alternatives []sourceProposal `json:"alternatives"`
+	Schema        int               `json:"schema"`
+	Commit        string            `json:"commit"`
+	Objective     string            `json:"objective"`
+	References    []string          `json:"references"`
+	Alternatives  []sourceProposal  `json:"alternatives"`
+	PriorFindings []researchFinding `json:"prior_findings,omitempty"`
 }
 
 type trialConfig struct {
@@ -98,7 +99,8 @@ func isTrustPath(name string) bool {
 	switch name {
 	case "main.go", "release.go", "source_release.go", "approval.go", "trial.go", "experiment.go", "remote_sandbox.go",
 		"research.go", "code.go", "capability.go", "strategy.go", "run_progress.go", "daily_archive.go", "evolution_overview.go",
-		"local_retry_release.go", "observations.go", "task_execution.go", "experiment_checkpoint.go", "experiment_stages.go", "repo_index.go", "architecture.go":
+		"local_retry_release.go", "observations.go", "task_execution.go", "experiment_checkpoint.go", "experiment_stages.go", "repo_index.go", "architecture.go",
+		"run_budget.go", "engine.go", "automatic.go", "research_memory.go", "learned_workflow.go", "learned_workflow_registry.go":
 		return true
 	}
 	return strings.HasPrefix(name, "sandbox/") || strings.HasPrefix(name, "deployment/") ||
@@ -241,7 +243,7 @@ func (c trialConfig) startWorkspace(dir string) (workspace, error) {
 
 func validatePlan(ctx context.Context, c trialConfig, w workspace, p researchPlan) error {
 	if p.Schema != 1 || !commitID.MatchString(p.Commit) || len(p.Objective) < 5 || len(p.Objective) > 2000 ||
-		len(p.Alternatives) < 1 || len(p.Alternatives) > 3 {
+		len(p.Alternatives) < 1 || len(p.Alternatives) > 3 || !validResearchFindings(p.PriorFindings) {
 		return errors.New("invalid research plan")
 	}
 	actual, err := gitResult(w.git(ctx, w.repo, "rev-parse", "--verify", p.Commit+"^{commit}"))

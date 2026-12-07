@@ -32,7 +32,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           repository: LeonQin-ai/light-agent
-          ref: 68b0bef4336009765450f353acd6f4485443cd3e
+          ref: e93408e504023bef95731395755661d86199f0ee
           path: light-agent-native
           persist-credentials: false
       - name: Build and verify native Light Agent on Windows
@@ -43,6 +43,8 @@ jobs:
           & ./light-agent-native/backend/build.ps1 test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & ./light-agent-native/backend/build/light-agent-test.exe --evolver-native-retry
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & ./light-agent-native/backend/build/light-agent-test.exe --openai-request
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:COA_EVOLVER_TEST_BINARY = (Resolve-Path light-agent-native/backend/build/light-agent.exe).Path
           python -B light-agent-native/backend/tests/test_evolver_lessons_e2e.py -v
@@ -96,6 +98,30 @@ jobs:
       - run: cargo test --locked --manifest-path sandbox/Cargo.toml
       - run: python3 -B -m unittest discover -s sandbox/guest -v
       - run: python3 -B -m unittest discover -s sandbox/systemd -v
+      - uses: actions/checkout@v6
+        with:
+          repository: LeonQin-ai/light-agent
+          ref: e93408e504023bef95731395755661d86199f0ee
+          path: light-agent-native
+          persist-credentials: false
+      - name: Verify a daily learned workflow in a native chat
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v psql >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y postgresql-client
+          fi
+          cmake -S light-agent-native/backend -B "$RUNNER_TEMP/light-agent" -DCMAKE_BUILD_TYPE=Release
+          cmake --build "$RUNNER_TEMP/light-agent" --target light-agent -j 3
+          go build -mod=readonly -o "$RUNNER_TEMP/agent-evolver" .
+          python3 -B examples/learned_workflow_demo.py --evolver "$RUNNER_TEMP/agent-evolver" \
+            --light-agent "$RUNNER_TEMP/light-agent/light-agent" --report "$RUNNER_TEMP/learned-workflow.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: learned-workflow-native-proof
+          path: ${{ runner.temp }}/learned-workflow.json
+          if-no-files-found: error
 
   firecracker:
     if: github.event_name == 'workflow_dispatch'

@@ -94,7 +94,7 @@ func launch() error {
 		"EVOLVER_SOURCE_STARTUP_GRACE=30s",
 		"LIGHT_AGENT_SOURCE=windows-desktop", "EVOLVER_DAILY_RECORD_DIR="+filepath.Join(data, "daily-records"))
 	for _, name := range []string{"EVOLVER_AUTO_LOCAL_RETRY", "EVOLVER_RELEASE_SEED", "EVOLVER_RELEASE_TOKEN",
-		"EVOLVER_EVIDENCE_TOKEN", "LIGHT_AGENT_TOKEN"} {
+		"EVOLVER_EVIDENCE_TOKEN", "EVOLVER_WORKFLOW_TRAINING_TOKEN", "EVOLVER_WORKFLOW_HOLDOUT_TOKEN", "LIGHT_AGENT_TOKEN"} {
 		if value, ok := os.LookupEnv(name); ok {
 			evolverEnv = append(evolverEnv, name+"="+value)
 		}
@@ -116,6 +116,9 @@ func launch() error {
 	desktop.Env = append(clean, "LIGHT_AGENT_BUNDLE_DATA="+data,
 		"LIGHT_AGENT_EVOLVER_STATUS_URL=http://"+evolverAddress,
 		"LIGHT_AGENT_EVOLVER_RETRY_URL=http://"+evolverAddress)
+	if os.Getenv("EVOLVER_WORKFLOW_TRAINING_TOKEN") != "" && os.Getenv("EVOLVER_WORKFLOW_HOLDOUT_TOKEN") != "" {
+		desktop.Env = append(desktop.Env, "LIGHT_AGENT_EVOLVER_WORKFLOW_URL=http://"+evolverAddress)
+	}
 	if err := desktop.Run(); err != nil {
 		return fmt.Errorf("Light Agent 桌面未能打开。请查看启动日志。\n%s\n%w", logPath, err)
 	}

@@ -8,21 +8,25 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 )
 
 func TestIntegratedSignedCanaryAndRollback(t *testing.T) {
 	db := testPool(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
 	public, private, err := ed25519.GenerateKey(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	baseSHA, canarySHA := strings.Repeat("1", 64), strings.Repeat("2", 64)
+	builderPublic, builder, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tools := compileDeploymentTools(t)
+	baseSource, baseSHA := runtimeArchive(t, "baseline")
+	candidateSource, canarySHA := runtimeArchive(t, "candidate")
 	signed := func(payload string) VerifiedRelease {
 		sum := tokenHash(payload)
 		return VerifiedRelease{hex.EncodeToString(sum[:]), json.RawMessage(payload), ed25519.Sign(private, []byte(payload))}
@@ -43,34 +47,33 @@ func TestIntegratedSignedCanaryAndRollback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var readiness atomic.Bool
-	readiness.Store(true)
-	origin := func(sha, label string, isCandidate bool) *httptest.Server {
-		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == "/ready" {
-				if !isCandidate {
-					time.Sleep(8 * time.Millisecond)
-				}
-				if isCandidate && !readiness.Load() {
-					http.Error(w, "not ready", 503)
-					return
-				}
-				_ = json.NewEncoder(w).Encode(map[string]string{"artifact_sha256": sha})
-				return
-			}
-			_, _ = fmt.Fprint(w, label)
-		}))
-	}
-	stableOrigin, newOrigin := origin(baseSHA, "baseline", false), origin(canarySHA, "candidate", true)
-	defer stableOrigin.Close()
-	defer newOrigin.Close()
+	stableOrigin := tools.stage(t, registry.URL+"/releases", public, builder, base, baseSource, baseSHA)
+	newOrigin := tools.stage(t, registry.URL+"/releases", public, builder, candidate, candidateSource, canarySHA)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
 	driverToken, platformToken, operatorToken := strings.Repeat("d", 32), strings.Repeat("p", 32), strings.Repeat("o", 32)
-	traffic, err := NewTraffic(db, driverToken, "", []byte(strings.Repeat("t", 32)), map[string]StagedRelease{
+	traffic, err := NewTrafficWithBuildKey(db, driverToken, "", []byte(strings.Repeat("t", 32)), map[string]StagedRelease{
 		base.ID: {stableOrigin.URL, baseSHA, "/ready"}, candidate.ID: {newOrigin.URL, canarySHA, "/ready"},
-	})
+	}, builderPublic)
 	if err != nil {
 		t.Fatal(err)
 	}
+	legitimate := traffic.origins[candidate.ID]
+	unattested := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]string{"artifact_sha256": canarySHA})
+	}))
+	defer unattested.Close()
+	unattestedURL, err := legitimate.probe.Parse(unattested.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	withoutProof := legitimate
+	withoutProof.probe = unattestedURL
+	traffic.origins[candidate.ID] = withoutProof
+	if _, err := traffic.probe(ctx, candidate.ID); err == nil {
+		t.Fatal("a matching artifact label is insufficient in attestation mode")
+	}
+	traffic.origins[candidate.ID] = legitimate
 	if err := traffic.Init(ctx, base.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -139,37 +142,56 @@ func TestIntegratedSignedCanaryAndRollback(t *testing.T) {
 	if live := step(); live.Phase != canary {
 		t.Fatalf("canary transition missing: %+v", live)
 	}
-	var selected string
+	var selected, control string
 	for i := range 256 {
 		seed := make([]byte, 16)
 		seed[0] = byte(i)
 		sum := traffic.stickyMAC(seed)
-		if bucket(sum) < 500 {
+		if bucket(sum) < 500 && selected == "" {
 			selected = hex.EncodeToString(append(seed, sum[:16]...))
+		} else if bucket(sum) >= 500 && control == "" {
+			control = hex.EncodeToString(append(seed, sum[:16]...))
+		}
+		if selected != "" && control != "" {
 			break
 		}
 	}
-	if selected == "" {
-		t.Fatal("canary fixture requires a sticky bucket")
+	if selected == "" || control == "" {
+		t.Fatal("canary fixture requires sticky buckets for both origins")
 	}
-	user := func(want string) {
+	user := func(cookie, want string) {
 		t.Helper()
 		req := httptest.NewRequest(http.MethodGet, "/fixture", nil)
-		req.AddCookie(&http.Cookie{Name: stickyCookie, Value: selected})
+		req.AddCookie(&http.Cookie{Name: stickyCookie, Value: cookie})
 		res := httptest.NewRecorder()
 		traffic.PublicHandler().ServeHTTP(res, req)
 		if res.Code != 200 || res.Body.String() != want {
 			t.Fatalf("routing to %s: %d %s", want, res.Code, res.Body)
 		}
 	}
-	user("candidate")
-	readiness.Store(false)
+	for range 20 {
+		user(selected, "candidate")
+		user(control, "baseline")
+	}
 	traffic.observe(ctx)
-	if live := step(); live.Target != rolledBack || live.Phase != canary {
+	live = step()
+	if live.Gate != "healthy" {
+		t.Fatalf("real proxy requests did not qualify the canary: %+v", live)
+	}
+	call(http.MethodPost, path+"/advance", "stable", fmt.Sprintf(`{"expected_version":%d}`, live.Version), 202)
+	if live := step(); live.Phase != stable {
+		t.Fatalf("stable transition missing: %+v", live)
+	}
+	user(control, "candidate")
+	if err := os.WriteFile(newOrigin.FailMarker, []byte("unhealthy"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	traffic.observe(ctx)
+	if live := step(); live.Target != rolledBack || live.Phase != stable {
 		t.Fatalf("rollback not requested: %+v", live)
 	}
 	if live := step(); live.Phase != rolledBack {
 		t.Fatalf("rollback not applied: %+v", live)
 	}
-	user("baseline")
+	user(selected, "baseline")
 }

@@ -35,8 +35,8 @@ jobs:
           go mod verify
           printf 'Commit %s\n' "$revision" > "$reports/build.txt"
           go version >> "$reports/build.txt"
-          targets=(agent-evolver evolver-origin evolver-provider evolver-traffic)
-          packages=(. ./deployment/cmd/evolver-origin ./deployment/cmd/evolver-provider ./deployment/cmd/evolver-traffic)
+          targets=(agent-evolver evolver-attest evolver-origin evolver-provider evolver-traffic)
+          packages=(. ./deployment/cmd/evolver-attest ./deployment/cmd/evolver-origin ./deployment/cmd/evolver-provider ./deployment/cmd/evolver-traffic)
           for index in "${!targets[@]}"; do
             name=${targets[$index]}
             package=${packages[$index]}

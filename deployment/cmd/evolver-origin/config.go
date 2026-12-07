@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/ed25519"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,15 +11,19 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+
+	"agent-evolver/deployment"
 )
 
 type config struct {
 	Executable           string            `json:"executable"`
 	ExecutableSHA256     string            `json:"executable_sha256"`
 	SourceArtifactSHA256 string            `json:"source_artifact_sha256"`
+	BuildAttestation     string            `json:"build_attestation"`
 	Args                 []string          `json:"args"`
 	WorkingDirectory     string            `json:"working_directory"`
 	BackendURL           string            `json:"backend_url"`
@@ -26,6 +32,39 @@ type config struct {
 	Listen               string            `json:"listen"`
 	Environment          map[string]string `json:"environment"`
 	InheritEnvironment   []string          `json:"inherit_environment"`
+}
+
+func (c config) verifyBuildAttestation(pinned string) (*deployment.BuildAttestation, error) {
+	if c.BuildAttestation == "" && pinned == "" {
+		return nil, nil
+	}
+	public, err := base64.StdEncoding.Strict().DecodeString(pinned)
+	if c.BuildAttestation == "" || err != nil || len(public) != ed25519.PublicKeySize {
+		return nil, errors.New("origin build attestation requires the attestation file and EVOLVER_ORIGIN_BUILD_PUBLIC_KEY")
+	}
+	file, err := os.Open(c.BuildAttestation)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	const max = 4096
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() > max {
+		return nil, errors.New("origin build attestation must be a regular file of at most 4 KiB")
+	}
+	decoder := json.NewDecoder(io.LimitReader(file, max+1))
+	decoder.DisallowUnknownFields()
+	var proof deployment.BuildAttestation
+	if decoder.Decode(&proof) != nil || decoder.Decode(new(any)) != io.EOF {
+		return nil, errors.New("invalid origin build attestation")
+	}
+	if err := proof.Verify(public, proof.Manifest.ReleaseID, c.SourceArtifactSHA256, c.ExecutableSHA256); err != nil {
+		return nil, err
+	}
+	if proof.Manifest.Target != runtime.GOOS+"/"+runtime.GOARCH {
+		return nil, errors.New("origin build attestation target does not match the runtime platform")
+	}
+	return &proof, nil
 }
 
 var (

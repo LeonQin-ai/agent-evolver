@@ -89,11 +89,11 @@ def stage_desktop(args, work, port):
 
 
 @contextmanager
-def running_desktop(binary, light, work, workspace, profile, settings, env):
+def running_desktop(binary, light, work, workspace, profile, settings, env, preserve_model=False):
     state = work / "state"
     state.mkdir()
     # A random model name identifies the runtime that owns the port.
-    model = f"local-desktop-read-{secrets.token_hex(8)}"
+    model = settings["llm.model"] if preserve_model else f"local-desktop-read-{secrets.token_hex(8)}"
     config = {**settings, "llm.model": model, "http.bind": control.ADDRESS, "workspace": str(workspace),
               "reasoning.max_rounds": 8}
     (state / "light-agent.json").write_text(json.dumps(config), encoding="utf-8")

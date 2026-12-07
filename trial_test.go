@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -43,6 +44,8 @@ func TestReviewedPlanProducesOnlyPinnedEdits(t *testing.T) {
 	git("add", filename)
 	git("commit", "--quiet", "-m", "Baseline")
 	revision := git("rev-parse", "HEAD")
+	prior := researchFinding{EvaluationSHA256: strings.Repeat("a", 64), SuiteSHA256: strings.Repeat("b", 64), MeasuredCandidates: 1}
+	var forgePrior atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var input researchRequest
 		if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
@@ -50,22 +53,36 @@ func TestReviewedPlanProducesOnlyPinnedEdits(t *testing.T) {
 			return
 		}
 		if r.Header.Get("Authorization") != "Bearer research-token" || input.Commit != revision ||
-			len(input.EditableFiles) != 1 || input.EditableFiles[0].SHA256 != sourceDigest([]byte(current)) {
+			len(input.EditableFiles) != 1 || input.EditableFiles[0].SHA256 != sourceDigest([]byte(current)) ||
+			len(input.PriorFindings) != 1 || input.PriorFindings[0].EvaluationSHA256 != prior.EvaluationSHA256 {
 			http.Error(w, "missing pinned context", 400)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(researchPlan{
-			1, revision, input.Objective, input.ReferencePins, []sourceProposal{
+		output := researchPlan{
+			Schema: 1, Commit: revision, Objective: input.Objective, References: input.ReferencePins,
+			Alternatives: []sourceProposal{
 				{"example", "Return one per the fixture requirement.", []sourceEdit{{filename, input.EditableFiles[0].SHA256, improved}}},
 			},
-		})
+		}
+		if forgePrior.Load() {
+			output.PriorFindings = []researchFinding{prior}
+		}
+		_ = json.NewEncoder(w).Encode(output)
 	}))
 	defer server.Close()
 	config := trialConfig{GitRepository: repo, EditablePaths: []string{filename}}
-	planner := researchConfig{Endpoint: server.URL, Model: "fixture"}
+	planner := researchConfig{Endpoint: server.URL, Model: "fixture", priorFindings: []researchFinding{prior}}
 	plan, err := planner.plan(ctx, config, "Update the example return value", "research-token")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if len(plan.PriorFindings) != 1 || plan.PriorFindings[0].EvaluationSHA256 != prior.EvaluationSHA256 {
+		t.Fatal("checked research context was not pinned in the plan")
+	}
+	forgePrior.Store(true)
+	if _, err := planner.plan(ctx, config, "Update the example return value", "research-token"); err == nil ||
+		!strings.Contains(err.Error(), "attempted to attach prior findings") {
+		t.Fatalf("provider-owned research memory was accepted: %v", err)
 	}
 	work := t.TempDir()
 	workspace, err := config.startWorkspace(work)
@@ -205,6 +222,9 @@ func testTrialPipeline(t *testing.T, ctx context.Context, config trialConfig, pl
 	if err != nil || report.Selected == nil || *report.Selected != "example" {
 		t.Fatalf("experiment: %+v %v", report, err)
 	}
+	if report.measuredFinding == nil || report.measuredFinding.Selected == nil || report.measuredFinding.Selected.HistoricalRecoveryBPS != 10000 {
+		t.Fatalf("completed paired evaluation did not produce a checked research finding: %+v", report.measuredFinding)
+	}
 	measurement := filepath.Join(experiment, "candidate-01", "sandbox.json")
 	if err := os.Remove(measurement); err != nil {
 		t.Fatal(err)
@@ -212,6 +232,9 @@ func testTrialPipeline(t *testing.T, ctx context.Context, config trialConfig, pl
 	resumed, err := config.runCheckpointedExperiment(ctx, plan, experiment, true)
 	if err != nil || resumed.Selected == nil || *resumed.Selected != *report.Selected {
 		t.Fatalf("resume did not restore the original comparison: %+v %v", resumed, err)
+	}
+	if resumed.measuredFinding == nil || resumed.measuredFinding.EvaluationSHA256 != report.measuredFinding.EvaluationSHA256 {
+		t.Fatalf("checkpointed experiment changed its checked finding: %+v", resumed.measuredFinding)
 	}
 	if _, err := os.Stat(measurement); err != nil {
 		t.Fatalf("committed measurement was not restored: %v", err)

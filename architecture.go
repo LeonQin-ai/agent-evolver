@@ -23,6 +23,7 @@ type architectureDecision struct {
 	BaselineSHA256   string               `json:"baseline_sha256,omitempty"`
 	SuiteSHA256      string               `json:"suite_sha256,omitempty"`
 	References       []string             `json:"references"`
+	PriorFindings    []researchFinding    `json:"prior_findings,omitempty"`
 	Alternatives     []architectureOption `json:"alternatives"`
 	Selected         *string              `json:"selected"`
 }
@@ -34,7 +35,7 @@ func recordArchitectureDecision(out string, plan researchPlan, experiment trialR
 		return errors.New("architecture decision requires matching compared alternatives")
 	}
 	record := architectureDecision{Schema: 1, State: "no_qualified_comparison", Objective: plan.Objective, BaseCommit: plan.Commit,
-		References: append([]string{}, plan.References...)}
+		References: append([]string{}, plan.References...), PriorFindings: plan.PriorFindings}
 	var evaluation struct {
 		SuiteSHA256 string `json:"suite_sha256"`
 		Baseline    struct {

@@ -98,6 +98,8 @@
 
 可使用 `evolver-origin` 校验并启动两个版本的原生可执行文件，对外提供已测量的就绪状态，再将它们注册到流量驱动。同一主机上的多个 Agent Evolver 控制面可分别设置 `EVOLVER_LISTEN`，使用不同的环回端口。 [运行实例适配器](cmd/evolver-origin/README.md)
 
+源码发布可在签名制品之外附加独立的构建签名。签名绑定源码发布 ID、归档摘要、实际可执行文件摘要和目标平台。设置 `EVOLVER_TRAFFIC_BUILD_PUBLIC_KEY` 后，流量驱动在启动和切换源码版本前要求运行实例提供匹配的已签名构建记录。流量驱动按预置的环回或 HTTPS 地址访问可信运行实例，运行实例在本机核对实际启动的可执行文件。对于按清单 ID 注册的声明式能力，仍使用清单摘要校验。
+
 | 环境变量 | 用途 |
 | --- | --- |
 | `EVOLVER_TRAFFIC_DATABASE_URL` | 保存实际路由状态和幂等回执的 PostgreSQL 数据库 |
@@ -105,6 +107,7 @@
 | `EVOLVER_TRAFFIC_STICKY_SEED` | 至少 32 字节的 Base64 密钥，用于验证灰度分桶 Cookie |
 | `EVOLVER_PROVIDER_DRIVER_TOKEN` | 平台桥接访问流量控制端口所用的 token |
 | `EVOLVER_TRAFFIC_PROBE_TOKEN` | 可选的上游只读探针 Bearer token |
+| `EVOLVER_TRAFFIC_BUILD_PUBLIC_KEY` | Base64 编码的 Ed25519 构建公钥。配置后，源码版本的就绪响应必须携带此密钥验证通过的构建签名 |
 | `EVOLVER_TRAFFIC_CONTROL_LISTEN` | 默认 `127.0.0.1:8093`，只允许环回地址 |
 | `EVOLVER_TRAFFIC_LISTEN` | 默认 `127.0.0.1:8094`，业务流量监听 |
 | `EVOLVER_TRAFFIC_TLS_CERT`、`EVOLVER_TRAFFIC_TLS_KEY` | 非环回业务监听所需的证书和私钥 |
@@ -132,3 +135,5 @@
 影子阶段只探测候选实例，业务请求继续走基线。灰度由带签名的 Cookie 稳定分配，同一个 Cookie 的用户始终落入同一个分桶。约 5% 的分桶指向候选，每个实际请求只发送到一个上游。稳定阶段全部用户流量切换到候选，回退后切回基线。
 
 测量使用最近一分钟内、本次阶段产生的真实 HTTP 状态和响应时间。影子阶段对比两个探针。灰度阶段只比较实际代理流量的响应头延迟和 HTTP 5xx，样本不足时无法晋升。稳定阶段持续比较探针并检测业务 5xx。测量样本保存在驱动进程的有界内存中，进程重启后重新积累。路由状态、版本条件和回执由 PostgreSQL 保存。当前建议每个业务通道使用一个流量驱动实例，以完整汇总该通道的探针和业务样本。
+
+`go test -v ./deployment -run TestIntegratedSignedCanaryAndRollback` 使用独立 PostgreSQL schema、环回服务和两份测试源码归档。它编译实际可执行文件，使用独立构建密钥签名，启动两个运行实例并测量真实代理请求，随后验证影子、灰度、稳定和自动回滚。对照探针返回相同源码摘要且缺少构建签名时被拒绝。

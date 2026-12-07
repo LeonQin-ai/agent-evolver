@@ -49,15 +49,22 @@ func (e engine) start(ctx context.Context, key string) (int64, error) {
 }
 
 func (e engine) enqueue(ctx context.Context, key string, priority int16) (int64, error) {
+	budget, err := readRunBudget()
+	if err != nil {
+		return 0, err
+	}
 	tx, err := e.db.Begin(ctx)
 	if err != nil {
 		return 0, err
 	}
 	defer tx.Rollback(ctx)
 	var id int64
-	err = tx.QueryRow(ctx, `INSERT INTO evolution_run(trigger_key,priority,strategy_revision,strategy_generation)
-		SELECT $1,$2,revision,generation FROM evolution_strategy_channel WHERE name='discovery'
-        ON CONFLICT DO NOTHING RETURNING id`, key, priority).Scan(&id)
+	err = tx.QueryRow(ctx, `INSERT INTO evolution_run(trigger_key,priority,strategy_revision,strategy_generation,
+		budget_deadline,budget_max_candidates,budget_max_sandboxes,budget_max_archive_bytes)
+		SELECT $1,$2,revision,generation,clock_timestamp()+make_interval(secs=>$3),$4,$5,$6
+		FROM evolution_strategy_channel WHERE name='discovery'
+        ON CONFLICT DO NOTHING RETURNING id`, key, priority, float64(budget.seconds), budget.candidates,
+		budget.sandboxes, budget.archiveBytes).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		err = tx.QueryRow(ctx, "SELECT id FROM evolution_run WHERE trigger_key=$1", key).Scan(&id)
 	} else if err == nil {
@@ -84,29 +91,37 @@ func (e engine) stepWithLocalRelease(ctx context.Context, localRetry ed25519.Pri
 		return false, err
 	}
 	defer tx.Rollback(ctx)
+	expired, err := tx.Exec(ctx, expireRunBudget)
+	if err != nil {
+		return false, err
+	}
+	if expired.RowsAffected() != 0 {
+		return true, tx.Commit(ctx)
+	}
 
 	// Claim an individual ready node so independent nodes in the same run
 	// can proceed. Disconnecting rolls back the node and releases the claim.
 	var id int64
 	var trigger, name string
 	var inputs []byte
-	var cutoff, startedAt time.Time
+	var cutoff, startedAt, deadline time.Time
 	var attempts, maxAttempts, timeoutMS int
 	var pin strategyPin
 	err = tx.QueryRow(ctx, `SELECT r.id,r.trigger_key,r.created_at,r.strategy_revision,r.strategy_generation,s.min_failures,
 		t.name,COALESCE((SELECT jsonb_object_agg(d.name,d.result) FROM evolution_task d
 			WHERE d.run_id=t.run_id AND d.name=ANY(t.dependencies)), '{}'::jsonb),clock_timestamp(),
-		t.attempts,t.max_attempts,t.timeout_ms
+		t.attempts,t.max_attempts,t.timeout_ms,r.budget_deadline
 		FROM evolution_task t JOIN evolution_run r ON r.id=t.run_id
 		JOIN evolution_strategy s ON s.revision=r.strategy_revision
 		WHERE t.state='pending' AND t.retry_at<=clock_timestamp()
 		AND r.completed_at IS NULL AND r.cancelled_at IS NULL AND r.failed_at IS NULL
+		AND r.budget_deadline>clock_timestamp()
 		AND NOT EXISTS (SELECT 1 FROM unnest(t.dependencies) AS dep(name)
 			WHERE NOT EXISTS (SELECT 1 FROM evolution_task d
 				WHERE d.run_id=t.run_id AND d.name=dep.name AND d.state='completed'))
 		ORDER BY r.priority DESC,r.id,t.name FOR NO KEY UPDATE OF t SKIP LOCKED LIMIT 1`).
 		Scan(&id, &trigger, &cutoff, &pin.Revision, &pin.Generation, &pin.Threshold, &name, &inputs, &startedAt,
-			&attempts, &maxAttempts, &timeoutMS)
+			&attempts, &maxAttempts, &timeoutMS, &deadline)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
@@ -114,7 +129,11 @@ func (e engine) stepWithLocalRelease(ctx context.Context, localRetry ed25519.Pri
 		return false, err
 	}
 	attempt := attempts + 1
-	data, lesson, taskErr, err := executeTaskAttempt(ctx, tx, id, name, cutoff, pin, inputs, time.Duration(timeoutMS)*time.Millisecond)
+	timeout := min(time.Duration(timeoutMS)*time.Millisecond, deadline.Sub(startedAt))
+	if timeout < time.Millisecond {
+		return true, nil
+	}
+	data, lesson, taskErr, err := executeTaskAttempt(ctx, tx, id, name, cutoff, pin, inputs, timeout)
 	if err != nil {
 		return false, err
 	}
@@ -122,13 +141,17 @@ func (e engine) stepWithLocalRelease(ctx context.Context, localRetry ed25519.Pri
 	// commits against cancellation, while remaining compatible with the
 	// foreign-key locks acquired by concurrent nodes' progress events.
 	var stopped bool
-	if err := tx.QueryRow(ctx, `SELECT cancelled_at IS NOT NULL OR failed_at IS NOT NULL FROM evolution_run
-		WHERE id=$1 FOR NO KEY UPDATE`, id).Scan(&stopped); err != nil {
+	var currentTime time.Time
+	if err := tx.QueryRow(ctx, `SELECT cancelled_at IS NOT NULL OR failed_at IS NOT NULL,clock_timestamp() FROM evolution_run
+		WHERE id=$1 FOR NO KEY UPDATE`, id).Scan(&stopped, &currentTime); err != nil {
 		return false, err
 	}
-	if stopped {
+	remaining := deadline.Sub(currentTime)
+	if stopped || remaining <= 0 {
 		return true, nil
 	}
+	ctx, cancel := context.WithTimeout(ctx, remaining)
+	defer cancel()
 	if err := recordRunProgressAt(ctx, tx, id, "task", name, "started", attempt, &startedAt); err != nil {
 		return false, err
 	}

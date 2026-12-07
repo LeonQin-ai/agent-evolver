@@ -1,7 +1,9 @@
 package deployment
 
 import (
+	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -50,14 +52,23 @@ type Traffic struct {
 	origins     map[string]stagedOrigin
 	probeClient *http.Client
 	probeToken  string
+	buildKey    ed25519.PublicKey
 	sticky      []byte
 	auth        [32]byte
 	measures    measurements
 }
 
 func NewTraffic(db *pgxpool.Pool, token, probeToken string, seed []byte, releases map[string]StagedRelease) (*Traffic, error) {
+	return NewTrafficWithBuildKey(db, token, probeToken, seed, releases, nil)
+}
+
+// NewTrafficWithBuildKey requires builder-signed readiness for source releases when the key is pinned.
+func NewTrafficWithBuildKey(db *pgxpool.Pool, token, probeToken string, seed []byte, releases map[string]StagedRelease, buildKey ed25519.PublicKey) (*Traffic, error) {
 	if db == nil || len(token) < 32 || len(seed) < 32 || len(releases) < 1 {
 		return nil, errors.New("traffic requires PostgreSQL, a driver token, a sticky seed and staged release origins")
+	}
+	if len(buildKey) != 0 && len(buildKey) != ed25519.PublicKeySize {
+		return nil, errors.New("traffic builder key must be an Ed25519 public key")
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.ResponseHeaderTimeout = 30 * time.Second
@@ -97,7 +108,7 @@ func NewTraffic(db *pgxpool.Pool, token, probeToken string, seed []byte, release
 	}
 	return &Traffic{
 		db: db, origins: origins, sticky: append([]byte(nil), seed...),
-		auth: tokenHash("Bearer " + token), probeToken: probeToken,
+		auth: tokenHash("Bearer " + token), probeToken: probeToken, buildKey: bytes.Clone(buildKey),
 		probeClient: &http.Client{
 			Timeout: 2 * time.Second,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
@@ -300,11 +311,18 @@ func (t *Traffic) probe(ctx context.Context, id string) (time.Duration, error) {
 	raw, err := io.ReadAll(io.LimitReader(res.Body, 1025))
 	elapsed := time.Since(started)
 	var proof struct {
-		Artifact string `json:"artifact_sha256"`
+		Artifact   string            `json:"artifact_sha256"`
+		Executable string            `json:"executable_sha256"`
+		Build      *BuildAttestation `json:"build_attestation"`
 	}
 	if err != nil || len(raw) > 1024 || res.StatusCode != http.StatusOK ||
 		json.Unmarshal(raw, &proof) != nil || proof.Artifact != origin.artifact {
 		return elapsed, errors.New("origin probe failed or digest differs")
+	}
+	// Capability releases use their manifest ID as the configured artifact digest.
+	if len(t.buildKey) != 0 && id != origin.artifact &&
+		(proof.Build == nil || proof.Build.Verify(t.buildKey, id, origin.artifact, proof.Executable) != nil) {
+		return elapsed, errors.New("source origin lacks a valid runtime build attestation")
 	}
 	return elapsed, nil
 }

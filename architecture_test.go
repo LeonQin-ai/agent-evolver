@@ -11,9 +11,10 @@ import (
 func TestArchitectureDecisionRequiresMeasuredAlternatives(t *testing.T) {
 	base := strings.Repeat("a", 40)
 	selected := "second"
+	prior := researchFinding{EvaluationSHA256: strings.Repeat("e", 64), SuiteSHA256: strings.Repeat("d", 64), MeasuredCandidates: 1}
 	plan := researchPlan{Commit: base, Objective: "Compare two bounded scheduler changes", Alternatives: []sourceProposal{
 		{ID: "first", Rationale: "Preserve existing queues"}, {ID: "second", Rationale: "Reduce claim contention"},
-	}}
+	}, PriorFindings: []researchFinding{prior}}
 	newReport := func(count int) trialReport {
 		options := []map[string]any{
 			{"id": "second", "artifact_sha256": strings.Repeat("b", 64), "eligible": true},
@@ -41,6 +42,9 @@ func TestArchitectureDecisionRequiresMeasuredAlternatives(t *testing.T) {
 		}
 		if len(decision.Alternatives) != 2 || (count == 2) != (decision.Selected != nil) {
 			t.Fatalf("wrong ADR state with %d measured alternatives: %s", count, body)
+		}
+		if len(decision.PriorFindings) != 1 || decision.PriorFindings[0].EvaluationSHA256 != prior.EvaluationSHA256 {
+			t.Fatalf("ADR did not pin its prior finding: %s", body)
 		}
 	}
 }

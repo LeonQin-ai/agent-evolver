@@ -29,7 +29,9 @@ import (
 )
 
 //go:embed schema.sql
-var schema string
+var coreSchema string
+
+var schema = coreSchema + "\n" + learnedWorkflowSchema
 
 var identifier = regexp.MustCompile("^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}$")
 
@@ -66,6 +68,9 @@ func run() error {
 			return runPublishCommand(ctx, os.Args[2:], os.Stdout)
 		}
 		return fmt.Errorf("unknown command %q", os.Args[1])
+	}
+	if _, err := readRunBudget(); err != nil {
+		return err
 	}
 	dsn := os.Getenv("DATABASE_URL")
 	if dsn == "" {
@@ -170,6 +175,20 @@ func run() error {
 		extensions = append(extensions, func(mux *http.ServeMux) {
 			mux.HandleFunc("POST /v1/evidence/traces", authorizedOperator(evidenceToken, e.ingestTrusted))
 		})
+	}
+	workflowTraining, workflowHoldout := os.Getenv("EVOLVER_WORKFLOW_TRAINING_TOKEN"), os.Getenv("EVOLVER_WORKFLOW_HOLDOUT_TOKEN")
+	if workflowTraining != "" || workflowHoldout != "" {
+		if err := workflowTokens(key, operatorToken, workflowTraining, workflowHoldout, evidenceToken, lessonToken,
+			os.Getenv("LIGHT_AGENT_TOKEN"), os.Getenv("EVOLVER_PLATFORM_TOKEN"), os.Getenv("EVOLVER_RESEARCH_TOKEN")); err != nil {
+			return err
+		}
+		registry := learnedWorkflowRegistry{e, key}
+		extensions = append(extensions, func(mux *http.ServeMux) { registry.register(mux, operatorToken, workflowTraining, workflowHoldout) })
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			registry.work(ctx)
+		}()
 	}
 	sourceReleases, err := newSourceRegistry(false)
 	if err != nil {

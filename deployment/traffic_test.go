@@ -28,6 +28,9 @@ func TestTrafficUsesRealOriginsAndRollsBack(t *testing.T) {
 	origin := func(artifact, label string, writes *atomic.Int64) *httptest.Server {
 		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/ready" && r.Method == http.MethodGet {
+				// The traffic report stores whole milliseconds. A deliberately
+				// measurable probe remains nonzero even on a fast loopback.
+				time.Sleep(3 * time.Millisecond)
 				_ = json.NewEncoder(w).Encode(map[string]string{"artifact_sha256": artifact})
 				return
 			}

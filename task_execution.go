@@ -72,7 +72,7 @@ func persistTaskFailure(ctx context.Context, tx pgx.Tx, runID int64, name string
 	if _, err := tx.Exec(ctx, `UPDATE evolution_task SET attempts=$3,state='failed' WHERE run_id=$1 AND name=$2`, runID, name, attempt); err != nil {
 		return err
 	}
-	_, err := tx.Exec(ctx, `UPDATE evolution_run SET failed_at=clock_timestamp() WHERE id=$1`, runID)
+	_, err := tx.Exec(ctx, `UPDATE evolution_run SET failed_at=clock_timestamp(),failure_reason='task_attempts' WHERE id=$1`, runID)
 	return err
 }
 

@@ -19,6 +19,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"agent-evolver/deployment"
 )
 
 type runtimeOrigin struct {
@@ -29,6 +31,7 @@ type runtimeOrigin struct {
 	probeAuth     string
 	artifact      string
 	executableSHA string
+	build         *deployment.BuildAttestation
 	alive         func() bool
 	client        *http.Client
 }
@@ -87,9 +90,11 @@ func (o runtimeOrigin) readiness(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		return
 	}
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"ready": true, "artifact_sha256": o.artifact, "executable_sha256": o.executableSHA,
-	})
+	result := map[string]any{"ready": true, "artifact_sha256": o.artifact, "executable_sha256": o.executableSHA}
+	if o.build != nil {
+		result["build_attestation"] = o.build
+	}
+	_ = json.NewEncoder(w).Encode(result)
 }
 
 func (o runtimeOrigin) requestOK(ctx context.Context, method string, endpoint *url.URL) bool {
@@ -136,6 +141,10 @@ func run(ctx context.Context, cfg config, probeAuth, backendAuth string) error {
 	if shutdown != nil && backendAuth == "" {
 		return errors.New("a private backend token is required for an HTTP shutdown endpoint")
 	}
+	build, err := cfg.verifyBuildAttestation(os.Getenv("EVOLVER_ORIGIN_BUILD_PUBLIC_KEY"))
+	if err != nil {
+		return err
+	}
 	cfg.Executable, err = filepath.Abs(cfg.Executable)
 	if err != nil {
 		return err
@@ -174,6 +183,7 @@ func run(ctx context.Context, cfg config, probeAuth, backendAuth string) error {
 	origin := runtimeOrigin{
 		backend: backend, health: health, shutdown: shutdown, backendAuth: backendAuth, probeAuth: probeAuth,
 		artifact: cfg.SourceArtifactSHA256, executableSHA: cfg.ExecutableSHA256,
+		build: build,
 		alive: func() bool { return serving.Load() && c.alive() },
 		client: &http.Client{
 			Transport: transport, Timeout: 2 * time.Second,

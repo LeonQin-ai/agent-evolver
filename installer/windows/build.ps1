@@ -2,6 +2,7 @@
 param(
     [string] $LightAgent = (Join-Path $PSScriptRoot '../../../light-agent'),
     [string] $OutputDir = (Join-Path $PSScriptRoot '../../dist/windows'),
+    [string] $StagingRoot = $env:TEMP,
     [string] $PostgresZip,
     [string] $ChineseMessages,
     [string] $Go = 'go.exe',
@@ -21,7 +22,7 @@ if (-not (Select-String -LiteralPath (Join-Path $backend 'tools/desktop.cc') -Si
     throw 'Build Light Agent from the feat/agent-evolver-integration branch with bundle support.'
 }
 $out = (New-Item -ItemType Directory -Path $OutputDir -Force).FullName
-$stage = (New-Item -ItemType Directory -Path (Join-Path $env:TEMP ('light-agent-evolver-build-' + [guid]::NewGuid().ToString('N')))).FullName
+$stage = (New-Item -ItemType Directory -Path (Join-Path $StagingRoot ('light-agent-evolver-build-' + [guid]::NewGuid().ToString('N')))).FullName
 $payload = (New-Item -ItemType Directory -Path (Join-Path $stage 'payload')).FullName
 
 function Invoke-BuildTool([string] $Program, [string[]] $Arguments) {

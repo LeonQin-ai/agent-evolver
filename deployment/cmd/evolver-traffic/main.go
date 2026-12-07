@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
@@ -76,6 +77,13 @@ func run() error {
 	if err != nil || len(seed) < 32 {
 		return errors.New("EVOLVER_TRAFFIC_STICKY_SEED requires at least 32 base64-encoded bytes")
 	}
+	var buildKey ed25519.PublicKey
+	if encoded := os.Getenv("EVOLVER_TRAFFIC_BUILD_PUBLIC_KEY"); encoded != "" {
+		buildKey, err = base64.StdEncoding.Strict().DecodeString(encoded)
+		if err != nil || len(buildKey) != ed25519.PublicKeySize {
+			return errors.New("EVOLVER_TRAFFIC_BUILD_PUBLIC_KEY requires a Base64 Ed25519 public key")
+		}
+	}
 	controlAddr := env("EVOLVER_TRAFFIC_CONTROL_LISTEN", "127.0.0.1:8093")
 	if !loopback(controlAddr) {
 		return errors.New("traffic control listener must use a loopback IP")
@@ -92,7 +100,7 @@ func run() error {
 		return err
 	}
 	defer pool.Close()
-	traffic, err := deployment.NewTraffic(pool, os.Getenv("EVOLVER_PROVIDER_DRIVER_TOKEN"), os.Getenv("EVOLVER_TRAFFIC_PROBE_TOKEN"), seed, config.Releases)
+	traffic, err := deployment.NewTrafficWithBuildKey(pool, os.Getenv("EVOLVER_PROVIDER_DRIVER_TOKEN"), os.Getenv("EVOLVER_TRAFFIC_PROBE_TOKEN"), seed, config.Releases, buildKey)
 	if err != nil {
 		return err
 	}

@@ -8,6 +8,17 @@ CREATE TABLE IF NOT EXISTS evolution_run (
 ALTER TABLE evolution_run ADD COLUMN IF NOT EXISTS priority smallint NOT NULL DEFAULT 0;
 ALTER TABLE evolution_run ADD COLUMN IF NOT EXISTS cancelled_at timestamptz;
 ALTER TABLE evolution_run ADD COLUMN IF NOT EXISTS failed_at timestamptz;
+ALTER TABLE evolution_run ADD COLUMN IF NOT EXISTS failure_reason text;
+ALTER TABLE evolution_run ADD COLUMN IF NOT EXISTS budget_deadline timestamptz;
+UPDATE evolution_run SET budget_deadline=created_at+interval '4 hours' WHERE budget_deadline IS NULL;
+ALTER TABLE evolution_run ALTER COLUMN budget_deadline SET DEFAULT (now()+interval '4 hours');
+ALTER TABLE evolution_run ALTER COLUMN budget_deadline SET NOT NULL;
+ALTER TABLE evolution_run ADD COLUMN IF NOT EXISTS budget_max_candidates smallint NOT NULL DEFAULT 3
+    CHECK (budget_max_candidates BETWEEN 1 AND 3);
+ALTER TABLE evolution_run ADD COLUMN IF NOT EXISTS budget_max_sandboxes smallint NOT NULL DEFAULT 8
+    CHECK (budget_max_sandboxes BETWEEN 1 AND 8);
+ALTER TABLE evolution_run ADD COLUMN IF NOT EXISTS budget_max_archive_bytes bigint NOT NULL DEFAULT 536870912
+    CHECK (budget_max_archive_bytes BETWEEN 1048576 AND 536870912);
 
 CREATE TABLE IF NOT EXISTS evolution_trace (
     id text PRIMARY KEY,
@@ -53,6 +64,8 @@ CREATE INDEX IF NOT EXISTS evolution_run_pending ON evolution_run(id) WHERE comp
 CREATE INDEX IF NOT EXISTS evolution_run_ready ON evolution_run(priority DESC, id)
     WHERE completed_at IS NULL AND cancelled_at IS NULL;
 CREATE INDEX IF NOT EXISTS evolution_run_daily ON evolution_run(id DESC) WHERE trigger_key LIKE 'daily:%';
+CREATE INDEX IF NOT EXISTS evolution_run_budget_deadline ON evolution_run(budget_deadline, id)
+    WHERE completed_at IS NULL AND cancelled_at IS NULL AND failed_at IS NULL;
 
 CREATE TABLE IF NOT EXISTS capability_release (
     id text PRIMARY KEY,
@@ -128,6 +141,24 @@ CREATE TABLE IF NOT EXISTS evolution_research_job (
 );
 
 ALTER TABLE evolution_research_job ADD COLUMN IF NOT EXISTS performance_signal jsonb;
+ALTER TABLE evolution_research_job ADD COLUMN IF NOT EXISTS candidate_versions smallint NOT NULL DEFAULT 0
+    CHECK (candidate_versions BETWEEN 0 AND 3);
+ALTER TABLE evolution_research_job ADD COLUMN IF NOT EXISTS plan_sha256 text;
+ALTER TABLE evolution_research_job ADD COLUMN IF NOT EXISTS sandbox_dispatches smallint NOT NULL DEFAULT 0
+    CHECK (sandbox_dispatches BETWEEN 0 AND 8);
+ALTER TABLE evolution_research_job ADD COLUMN IF NOT EXISTS sandbox_archive_bytes bigint NOT NULL DEFAULT 0
+    CHECK (sandbox_archive_bytes BETWEEN 0 AND 536870912);
+ALTER TABLE evolution_research_job ADD COLUMN IF NOT EXISTS sandbox_reserved_until timestamptz;
+
+CREATE TABLE IF NOT EXISTS evolution_research_memory (
+    run_id bigint PRIMARY KEY REFERENCES evolution_research_job(run_id) ON DELETE CASCADE,
+    scope_sha256 text NOT NULL CHECK (scope_sha256 ~ '^[a-f0-9]{64}$'),
+    evaluation_sha256 text NOT NULL CHECK (evaluation_sha256 ~ '^[a-f0-9]{64}$'),
+    finding jsonb NOT NULL CHECK (jsonb_typeof(finding)='object'),
+    UNIQUE(scope_sha256,evaluation_sha256)
+);
+
+CREATE INDEX IF NOT EXISTS evolution_research_memory_scope ON evolution_research_memory(scope_sha256,run_id DESC);
 
 ALTER TABLE evolution_run ADD COLUMN IF NOT EXISTS strategy_revision bigint NOT NULL DEFAULT 0;
 ALTER TABLE evolution_run ADD COLUMN IF NOT EXISTS strategy_generation bigint NOT NULL DEFAULT 0;

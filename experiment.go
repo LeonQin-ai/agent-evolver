@@ -44,12 +44,15 @@ type trialSamples struct {
 }
 
 type trialReport struct {
-	Schema     int               `json:"schema"`
-	Commit     string            `json:"base_commit"`
-	Selected   *string           `json:"selected"`
-	Evaluation json.RawMessage   `json:"evaluation"`
-	Rejected   map[string]string `json:"rejected"`
+	Schema          int               `json:"schema"`
+	Commit          string            `json:"base_commit"`
+	Selected        *string           `json:"selected"`
+	Evaluation      json.RawMessage   `json:"evaluation"`
+	Rejected        map[string]string `json:"rejected"`
+	measuredFinding *researchFinding
 }
+
+const sandboxCallTimeout = 30 * time.Minute
 
 func trustedCommand(ctx context.Context, limit int64, binary string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, binary, args...)
@@ -64,10 +67,13 @@ func trustedCommand(ctx context.Context, limit int64, binary string, args ...str
 }
 
 func (c trialConfig) measure(ctx context.Context, archive string) (sandboxResult, error) {
-	call, cancel := context.WithTimeout(ctx, 30*time.Minute)
+	release, err := sandboxBudget(ctx, archive)
+	if err != nil {
+		return sandboxResult{}, err
+	}
+	call, cancel := context.WithTimeout(ctx, sandboxCallTimeout)
 	defer cancel()
 	var output []byte
-	var err error
 	if c.SandboxURL != "" {
 		output, err = remoteSandbox(call, c.SandboxURL, os.Getenv("EVOLVER_SANDBOX_TOKEN"), archive)
 	} else {
@@ -80,7 +86,10 @@ func (c trialConfig) measure(ctx context.Context, archive string) (sandboxResult
 	if err := json.Unmarshal(output, &vm); err != nil {
 		return vm, fmt.Errorf("invalid sandbox result: %w", err)
 	}
-	return vm, validateSandboxMeasurement(vm)
+	if err := validateSandboxMeasurement(vm); err != nil {
+		return vm, err
+	}
+	return vm, release()
 }
 
 func validateSandboxMeasurement(vm sandboxResult) error {
@@ -266,7 +275,14 @@ func (c trialConfig) runCheckpointedExperiment(ctx context.Context, plan researc
 		}
 		report.Evaluation = data
 	}
-	return report, checkpointedReport(journal, report, approval)
+	if err := ctx.Err(); err != nil {
+		return report, err
+	}
+	if err := checkpointedReport(journal, report, approval); err != nil {
+		return report, err
+	}
+	report.measuredFinding = measuredResearchFinding(data, samples)
+	return report, nil
 }
 
 func saveJSON(name string, data any) error {

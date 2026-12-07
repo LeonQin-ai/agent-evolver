@@ -48,7 +48,8 @@ func recordRunProgressAt(ctx context.Context, executor runProgressExecutor, runI
 		valid = (stage == "research_plan" || stage == "experiment") && attempt > 0 &&
 			(event == "started" || event == "completed" || event == "failed")
 		retryStage := stage == "local_retry_release" || stage == "local_retry_review" || stage == "local_retry_rollback"
-		valid = valid || (retryStage && event == "completed" && attempt == 1)
+		workflowStage := stage == "workflow_release" || stage == "workflow_rollback"
+		valid = valid || ((retryStage || workflowStage) && event == "completed" && attempt == 1)
 	}
 	if runID <= 0 || !valid {
 		return errors.New("invalid evolution progress milestone")
@@ -59,14 +60,24 @@ func recordRunProgressAt(ctx context.Context, executor runProgressExecutor, runI
 }
 
 type runProgressRun struct {
-	ID          int64      `json:"id"`
-	Trigger     string     `json:"trigger"`
-	DailyDate   string     `json:"daily_date,omitempty"`
-	CreatedAt   time.Time  `json:"created_at"`
-	CompletedAt *time.Time `json:"completed_at,omitempty"`
-	CancelledAt *time.Time `json:"cancelled_at,omitempty"`
-	FailedAt    *time.Time `json:"failed_at,omitempty"`
-	State       string     `json:"state"`
+	ID            int64             `json:"id"`
+	Trigger       string            `json:"trigger"`
+	DailyDate     string            `json:"daily_date,omitempty"`
+	CreatedAt     time.Time         `json:"created_at"`
+	CompletedAt   *time.Time        `json:"completed_at,omitempty"`
+	CancelledAt   *time.Time        `json:"cancelled_at,omitempty"`
+	FailedAt      *time.Time        `json:"failed_at,omitempty"`
+	FailureReason *string           `json:"failure_reason,omitempty"`
+	Budget        runProgressBudget `json:"budget"`
+	State         string            `json:"state"`
+}
+
+type runProgressBudget struct {
+	Deadline        time.Time `json:"deadline"`
+	MaxCandidates   int       `json:"max_candidates"`
+	MaxSandboxes    int       `json:"max_sandboxes"`
+	MaxArchiveBytes int64     `json:"max_archive_bytes"`
+	MaxParallel     int       `json:"max_parallel_experiments"`
 }
 
 type runProgressTask struct {
@@ -81,9 +92,13 @@ type runProgressTask struct {
 }
 
 type runProgressJob struct {
-	State    string `json:"state"`
-	Attempts int    `json:"attempts"`
-	Selected bool   `json:"selected"`
+	State               string  `json:"state"`
+	Attempts            int     `json:"attempts"`
+	Selected            bool    `json:"selected"`
+	BudgetFailure       *string `json:"budget_failure,omitempty"`
+	CandidateVersions   int     `json:"candidate_versions"`
+	SandboxDispatches   int     `json:"sandbox_dispatches"`
+	SandboxArchiveBytes int64   `json:"sandbox_archive_bytes"`
 }
 
 type runProgressEvent struct {
@@ -160,12 +175,15 @@ func (e engine) readRunProgress(ctx context.Context, id int64, filter runProgres
 
 	var triggerKey string
 	run := &report.Run
-	err = tx.QueryRow(ctx, `SELECT id, trigger_key, created_at, completed_at, cancelled_at, failed_at
+	err = tx.QueryRow(ctx, `SELECT id,trigger_key,created_at,completed_at,cancelled_at,failed_at,failure_reason,
+		budget_deadline,budget_max_candidates,budget_max_sandboxes,budget_max_archive_bytes
 		FROM evolution_run WHERE id=$1`, id).
-		Scan(&run.ID, &triggerKey, &run.CreatedAt, &run.CompletedAt, &run.CancelledAt, &run.FailedAt)
+		Scan(&run.ID, &triggerKey, &run.CreatedAt, &run.CompletedAt, &run.CancelledAt, &run.FailedAt, &run.FailureReason,
+			&run.Budget.Deadline, &run.Budget.MaxCandidates, &run.Budget.MaxSandboxes, &run.Budget.MaxArchiveBytes)
 	if err != nil {
 		return report, err
 	}
+	run.Budget.MaxParallel = 1
 	trigger, detail, _ := strings.Cut(triggerKey, ":")
 	switch trigger {
 	case "daily":
@@ -204,8 +222,11 @@ func (e engine) readRunProgress(ctx context.Context, id int64, filter runProgres
 		return report, err
 	}
 	var job runProgressJob
-	err = tx.QueryRow(ctx, `SELECT state, attempts, selected IS NOT NULL
-		FROM evolution_research_job WHERE run_id=$1`, id).Scan(&job.State, &job.Attempts, &job.Selected)
+	err = tx.QueryRow(ctx, `SELECT state,attempts,selected IS NOT NULL,
+		CASE WHEN error IN ('budget_deadline','budget_exhausted') THEN error END,
+		candidate_versions,sandbox_dispatches,sandbox_archive_bytes FROM evolution_research_job WHERE run_id=$1`, id).
+		Scan(&job.State, &job.Attempts, &job.Selected, &job.BudgetFailure,
+			&job.CandidateVersions, &job.SandboxDispatches, &job.SandboxArchiveBytes)
 	if err == nil {
 		report.Automatic = &job
 	} else if !errors.Is(err, pgx.ErrNoRows) {

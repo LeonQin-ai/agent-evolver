@@ -52,7 +52,23 @@ SELECT jsonb_build_object('revision', c.revision, 'generation', c.generation,
 		FROM evolution_task WHERE run_id=d.id) stages
 	LEFT JOIN evolution_task shadow ON shadow.run_id=d.id AND shadow.name='strategy_shadow'
 	LEFT JOIN evolution_task sel ON sel.run_id=d.id AND sel.name='select'),
-	(SELECT release_id FROM capability_channel WHERE name='local')
+	(SELECT release_id FROM capability_channel WHERE name='local'),
+	(SELECT COALESCE(jsonb_agg(profile ORDER BY changed DESC NULLS LAST, activity DESC, name), '[]'::jsonb)
+	 FROM (SELECT state.name, event.created_at AS changed, GREATEST(profile.created_at, event.created_at, review.created_at) AS activity,
+		jsonb_build_object('name', state.name, 'active', state.active_release IS NOT NULL,
+			'generation', state.generation, 'frozen', state.frozen,
+			'event', CASE WHEN event.action IS NOT NULL THEN
+				jsonb_build_object('action', event.action, 'at', event.created_at) END,
+			'review', CASE WHEN review.run_id IS NOT NULL THEN
+				jsonb_build_object('run_id', review.run_id, 'action', review.action, 'at', review.created_at,
+					'training_count', review.training_count, 'holdout_count', review.holdout_count,
+					'baseline_matches', review.baseline_matches, 'challenger_matches', review.challenger_matches) END) AS profile
+		FROM learned_workflow_state state JOIN learned_workflow_profile profile ON profile.name=state.name
+		LEFT JOIN LATERAL (SELECT action, created_at FROM learned_workflow_event WHERE name=state.name
+			ORDER BY generation DESC LIMIT 1) event ON true
+		LEFT JOIN LATERAL (SELECT run_id, action, created_at, training_count, holdout_count, baseline_matches, challenger_matches
+			FROM learned_workflow_review WHERE name=state.name ORDER BY run_id DESC LIMIT 1) review ON true
+		ORDER BY changed DESC NULLS LAST, activity DESC, state.name LIMIT 6) latest)
 FROM evolution_strategy_channel c JOIN evolution_strategy s ON s.revision=c.revision WHERE c.name='discovery'`
 
 type evolutionOverview struct {
@@ -60,6 +76,7 @@ type evolutionOverview struct {
 	Strategy     json.RawMessage `json:"strategy"`
 	LastChange   json.RawMessage `json:"last_change"`
 	LatestDaily  json.RawMessage `json:"latest_daily"`
+	Learned      json.RawMessage `json:"learned_workflows"`
 	RuntimeRetry struct {
 		Active  bool                 `json:"active"`
 		Rollout *runtimeRetryRollout `json:"rollout"`
@@ -86,7 +103,7 @@ func (e engine) evolutionOverview(key ed25519.PrivateKey) http.HandlerFunc {
 		defer tx.Rollback(ctx)
 		out := evolutionOverview{Schema: 1}
 		var releaseID *string
-		if err := tx.QueryRow(ctx, overviewQuery).Scan(&out.Strategy, &out.LastChange, &out.LatestDaily, &releaseID); err != nil {
+		if err := tx.QueryRow(ctx, overviewQuery).Scan(&out.Strategy, &out.LastChange, &out.LatestDaily, &releaseID, &out.Learned); err != nil {
 			dbError(w, err)
 			return
 		}
