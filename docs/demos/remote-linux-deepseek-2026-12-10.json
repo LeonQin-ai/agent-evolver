@@ -1,0 +1,80 @@
+{
+  "status": "passed",
+  "model": "deepseek-flash",
+  "scheduled_at": "2026-12-10T21:48:00+08:00",
+  "before": {
+    "task_id": 0,
+    "tool_succeeded": false,
+    "status": "FAILED"
+  },
+  "after": {
+    "task_id": 1,
+    "tool_succeeded": true,
+    "status": "DONE"
+  },
+  "release": {
+    "id": "f50215b9702a14c38fe0ae8dcbc78bf9121eb5a050ac22a18dbe67a538ce5c06",
+    "manifest": {
+      "schema": 1,
+      "name": "normalize-label",
+      "run_id": 1,
+      "prior_release": null,
+      "workflow": [
+        {
+          "operation": "trim"
+        },
+        {
+          "operation": "lowercase"
+        }
+      ],
+      "tool": {
+        "name": "evolved_workflow",
+        "permission": "read_only",
+        "required_inputs": [
+          "name",
+          "input"
+        ],
+        "output": "output"
+      },
+      "skill_markdown": "# normalize-label\n\nInput: UTF-8 text, at most 1024 bytes.\nOutput: transformed text.\nScope: local data transformation.\nPermission: read only.\nIndependent replay: 4 / 4.",
+      "prompt": "Use evolved_workflow with name normalize-label for the explicitly requested transformation. Pass only the text supplied for this task.",
+      "training_samples": 4,
+      "holdout_samples": 4,
+      "baseline_matches": 0,
+      "challenger_matches": 4,
+      "holdout_evidence_sequences": [
+        5,
+        6,
+        7,
+        8
+      ]
+    },
+    "signature": "wNBQofQGKgtc6RAi2kXaIovFZnt/eUm3ASETL6hynsPDFLZGh8CbAp2AWc7pDybk9mlUjxSSPi+nbDNQLwwhDA==",
+    "public_key": "nkBDLyN+XiwD2IdHr65kwmdbYG8MSpy36FYi41eLFPI="
+  },
+  "audit": {
+    "events": [
+      {
+        "id": 1,
+        "name": "normalize-label",
+        "action": "promoted",
+        "created_at": "2026-12-10T21:48:01.423139+08:00",
+        "generation": 1,
+        "to_release": "f50215b9702a14c38fe0ae8dcbc78bf9121eb5a050ac22a18dbe67a538ce5c06",
+        "from_release": null
+      }
+    ],
+    "reviews": [
+      {
+        "name": "normalize-label",
+        "action": "promoted",
+        "run_id": 1,
+        "created_at": "2026-12-10T21:48:01.424049+08:00",
+        "holdout_count": 4,
+        "training_count": 4,
+        "baseline_matches": 0,
+        "challenger_matches": 4
+      }
+    ]
+  }
+}

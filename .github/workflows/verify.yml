@@ -55,7 +55,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go build -mod=readonly -o "$env:RUNNER_TEMP/evolver-origin.exe" ./deployment/cmd/evolver-origin
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -B examples/origin_demo.py --origin "$env:RUNNER_TEMP/evolver-origin.exe" --light-agent "$env:COA_EVOLVER_TEST_BINARY"
+          python -B -m examples.native.origin --origin "$env:RUNNER_TEMP/evolver-origin.exe" --light-agent "$env:COA_EVOLVER_TEST_BINARY"
       - name: Build and verify native Light Agent on Linux and macOS
         if: runner.os != 'Windows'
         shell: bash
@@ -68,7 +68,7 @@ jobs:
           python -B light-agent-native/backend/tests/test_trace_cursor_e2e.py -v
           python -B light-agent-native/backend/tests/test_evolution_overview_e2e.py -v
           go build -mod=readonly -o "$RUNNER_TEMP/evolver-origin" ./deployment/cmd/evolver-origin
-          python -B examples/origin_demo.py --origin "$RUNNER_TEMP/evolver-origin" --light-agent "$COA_EVOLVER_TEST_BINARY"
+          python -B -m examples.native.origin --origin "$RUNNER_TEMP/evolver-origin" --light-agent "$COA_EVOLVER_TEST_BINARY"
 
   postgres-and-sandbox:
     if: github.event_name != 'workflow_dispatch'
@@ -115,7 +115,7 @@ jobs:
           cmake -S light-agent-native/backend -B "$RUNNER_TEMP/light-agent" -DCMAKE_BUILD_TYPE=Release
           cmake --build "$RUNNER_TEMP/light-agent" --target light-agent -j 3
           go build -mod=readonly -o "$RUNNER_TEMP/agent-evolver" .
-          python3 -B examples/learned_workflow_demo.py --evolver "$RUNNER_TEMP/agent-evolver" \
+          python3 -B -m examples.evolution.learned_workflow --evolver "$RUNNER_TEMP/agent-evolver" \
             --light-agent "$RUNNER_TEMP/light-agent/light-agent" --report "$RUNNER_TEMP/learned-workflow.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
