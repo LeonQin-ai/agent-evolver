@@ -53,6 +53,12 @@ go run .
 
 ## Demo
 
+### Windows 原生桌面实录
+
+2026 年 12 月 10 日 22:02（北京时间），本机 Windows 的 Light Agent 桌面通过官方 `deepseek-flash` 调用工作流。实录先展示「待启用」，再展示每日评估自动签名发布后的「已启用」和独立验证得分 `0/4 → 4/4`。最后在聊天中运行工作流，得到 `daily review` 和本次执行的发布 ID。视频剪去了部分等待时间。[观看 73 秒实录](docs/demos/windows-native-deepseek-2026-12-10.mp4) · [本机验收报告](docs/demos/local-windows-deepseek-2026-12-10.json)
+
+[![Light Agent 进化记录显示工作流已启用，四条独立验证样本全部匹配](docs/demos/windows-native-deepseek-2026-12-10.png)](docs/demos/windows-native-deepseek-2026-12-10.mp4)
+
 ### 远端 Linux 与 DeepSeek 原生聊天
 
 2026 年 12 月 10 日 21:48（北京时间），远端 Linux 实例使用 `deepseek-flash` 完成了 Light Agent 原生聊天验收。同一条任务在工作流发布前为 `FAILED`。每日调度自动完成学习和独立回放，4 条留出样本全部匹配，工作流签名生效后，重新发送的任务达到 `DONE`。[验收报告](docs/demos/remote-linux-deepseek-2026-12-10.json)
