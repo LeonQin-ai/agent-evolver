@@ -31,7 +31,7 @@ flowchart LR
 
 ### 启动
 
-从源码运行需要 Go 1.26.11 和一个可初始化表的 PostgreSQL 库。将 `DATABASE_URL` 设置为实际连接字符串，使用下面的命令在仓库根目录启动。
+从源码运行需要 Go 1.26.12 和一个可初始化表的 PostgreSQL 库。将 `DATABASE_URL` 设置为实际连接字符串，使用下面的命令在仓库根目录启动。
 
 ```sh
 go run .
