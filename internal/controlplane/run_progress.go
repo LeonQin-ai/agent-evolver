@@ -45,7 +45,7 @@ func recordRunProgressAt(ctx context.Context, executor runProgressExecutor, runI
 			}
 		}
 	case "automatic":
-		valid = (stage == "research_plan" || stage == "experiment") && attempt > 0 &&
+		valid = (stage == "research_plan" || stage == "experiment" || stage == "source_publication") && attempt > 0 &&
 			(event == "started" || event == "completed" || event == "failed")
 		retryStage := stage == "local_retry_release" || stage == "local_retry_review" || stage == "local_retry_rollback"
 		workflowStage := stage == "workflow_release" || stage == "workflow_rollback"

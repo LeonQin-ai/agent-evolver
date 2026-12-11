@@ -109,7 +109,8 @@ func isTrustPath(name string) bool {
 	case "main.go", "release.go", "source_release.go", "approval.go", "trial.go", "experiment.go", "remote_sandbox.go",
 		"research.go", "code.go", "capability.go", "strategy.go", "run_progress.go", "daily_archive.go", "evolution_overview.go",
 		"local_retry_release.go", "observations.go", "task_execution.go", "experiment_checkpoint.go", "experiment_stages.go", "repo_index.go", "architecture.go",
-		"run_budget.go", "engine.go", "automatic.go", "research_memory.go", "learned_workflow.go", "learned_workflow_registry.go":
+		"run_budget.go", "engine.go", "automatic.go", "research_memory.go", "learned_workflow.go", "learned_workflow_registry.go",
+		"github_dispatch.go", "github_release.go", "automatic_publication.go", "evaluator_approval.go":
 		return true
 	}
 	return strings.HasPrefix(name, "sandbox/") || strings.HasPrefix(name, "deployment/") ||

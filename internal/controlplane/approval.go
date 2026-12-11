@@ -82,79 +82,115 @@ func runPublishCommand(ctx context.Context, args []string, out io.Writer) error 
 	if err := config.validate(); err != nil {
 		return err
 	}
-	registry, err := newSourceRegistry(true)
-	if err != nil {
-		return err
-	}
-	key, err := base64.StdEncoding.DecodeString(os.Getenv("EVOLVER_EVALUATION_PUBLIC_KEY"))
-	if err != nil || len(key) != ed25519.PublicKeySize || registry.key.Public().(ed25519.PublicKey).Equal(ed25519.PublicKey(key)) {
-		return errors.New("EVOLVER_EVALUATION_PUBLIC_KEY must be a separate base64 Ed25519 public key")
-	}
-	raw, err := readLimited(filepath.Join(*dir, "approval.json"), 4096)
-	if err != nil {
-		return err
-	}
 	signed, err := readLimited(*signaturePath, 512)
 	if err != nil {
 		return err
 	}
+	releases, err := publishExperiment(ctx, config, *dir, signed, "")
+	if err != nil {
+		return err
+	}
+	if _, err := dispatchPublishedCandidate(ctx, releases.Candidate); err != nil {
+		return err
+	}
+	return json.NewEncoder(out).Encode(releases)
+}
+
+type publishedExperiment struct {
+	Baseline  string `json:"baseline_release"`
+	Candidate string `json:"candidate_release"`
+}
+
+func evaluationPublicKey(registry *sourceRegistry) (ed25519.PublicKey, error) {
+	key, err := base64.StdEncoding.DecodeString(os.Getenv("EVOLVER_EVALUATION_PUBLIC_KEY"))
+	if err != nil || len(key) != ed25519.PublicKeySize || registry.key.Public().(ed25519.PublicKey).Equal(ed25519.PublicKey(key)) {
+		return nil, errors.New("EVOLVER_EVALUATION_PUBLIC_KEY must be a separate base64 Ed25519 public key")
+	}
+	return ed25519.PublicKey(key), nil
+}
+
+func publishExperiment(ctx context.Context, config trialConfig, dir string, signed []byte, expectedCandidate string) (publishedExperiment, error) {
+	var releases publishedExperiment
+	registry, err := newSourceRegistry(true)
+	if err != nil {
+		return releases, err
+	}
+	key, err := evaluationPublicKey(registry)
+	if err != nil {
+		return releases, err
+	}
+	raw, err := readLimited(filepath.Join(dir, "approval.json"), 4096)
+	if err != nil {
+		return releases, err
+	}
 	signature, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(signed)))
 	if err != nil || !ed25519.Verify(key, raw, signature) {
-		return errors.New("invalid independent experiment approval signature")
+		return releases, errors.New("invalid independent experiment approval signature")
 	}
 	var approval experimentApproval
 	if err := strictJSON(raw, &approval); err != nil {
-		return err
+		return releases, err
+	}
+	if expectedCandidate != "" && approval.CandidateID != expectedCandidate {
+		return releases, errors.New("independent approval does not match the scheduled candidate")
 	}
 	var plan researchPlan
-	if err := readJSONFile(filepath.Join(*dir, "plan.json"), 16<<20, &plan); err != nil {
-		return err
+	if err := readJSONFile(filepath.Join(dir, "plan.json"), 16<<20, &plan); err != nil {
+		return releases, err
 	}
 	if !commitID.MatchString(plan.Commit) {
-		return errors.New("invalid approved base commit")
+		return releases, errors.New("invalid approved base commit")
 	}
 	var samples trialSamples
-	samplesPath := filepath.Join(*dir, "samples.json")
+	samplesPath := filepath.Join(dir, "samples.json")
 	if err := readJSONFile(samplesPath, 16<<20, &samples); err != nil {
-		return err
+		return releases, err
 	}
 	report, err := trustedCommand(ctx, 16<<20, config.PythonBinary, config.Evaluator, "--suite", config.Suite, "--samples", samplesPath)
 	if err != nil {
-		return err
+		return releases, err
 	}
 	expected, err := approvalFor(plan.Commit, samples, report)
 	if err != nil {
-		return err
+		return releases, err
 	}
 	if expected == nil || *expected != approval {
-		return errors.New("approval does not match the reproduced evaluation")
+		return releases, errors.New("approval does not match the reproduced evaluation")
 	}
 	slot := 0
 	for i, candidate := range plan.Alternatives {
 		if candidate.ID == approval.CandidateID {
 			if slot != 0 {
-				return errors.New("ambiguous candidate slot")
+				return releases, errors.New("ambiguous candidate slot")
 			}
 			slot = i + 1
 		}
 	}
 	if slot == 0 {
-		return errors.New("approved candidate absent from plan")
+		return releases, errors.New("approved candidate absent from plan")
 	}
 	manifest := sourceManifest{Schema: 1, Kind: "source-experiment", Role: "baseline", BaseCommit: approval.BaseCommit,
 		ArtifactSHA256: approval.BaselineSHA256, SuiteSHA256: approval.SuiteSHA256, EvaluationSHA256: approval.EvaluationSHA256}
 	candidate := manifest
 	candidate.Role, candidate.ArtifactSHA256, candidate.CandidateID = "candidate", approval.CandidateSHA256, approval.CandidateID
 	candidate.BaselineSHA256 = approval.BaselineSHA256
-	baseID, err := registry.publish(filepath.Join(*dir, "baseline.tar"), manifest)
+	releases.Baseline, err = registry.publish(filepath.Join(dir, "baseline.tar"), manifest)
 	if err != nil {
-		return err
+		return releases, err
 	}
-	candidateID, err := registry.publish(filepath.Join(*dir, fmt.Sprintf("candidate-%02d", slot), "source.tar"), candidate)
+	releases.Candidate, err = registry.publish(filepath.Join(dir, fmt.Sprintf("candidate-%02d", slot), "source.tar"), candidate)
 	if err != nil {
-		return err
+		return releases, err
 	}
-	return json.NewEncoder(out).Encode(map[string]string{"baseline_release": baseID, "candidate_release": candidateID})
+	return releases, nil
+}
+
+func dispatchPublishedCandidate(ctx context.Context, candidate string) (bool, error) {
+	dispatched, err := dispatchGitHubRelease(ctx, candidate)
+	if err != nil {
+		return false, fmt.Errorf("signed candidate %s remains in the local registry after GitHub dispatch failed (%w). Retry by rerunning publish-experiment", candidate, err)
+	}
+	return dispatched, nil
 }
 
 func readLimited(name string, limit int64) ([]byte, error) {

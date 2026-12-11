@@ -1,5 +1,6 @@
 ; Compile with Inno Setup 6.3+ using an assembled, self-contained Windows payload.
 ; ISCC.exe /DPayloadDir=C:\path\to\payload /DInstallerOutputDir=C:\path\to\output setup.iss
+; Pass /DAppVersion=0.1.0-preview.1 to override the preview version.
 #ifndef PayloadDir
   #define PayloadDir "payload"
 #endif

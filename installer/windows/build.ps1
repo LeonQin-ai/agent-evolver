@@ -6,7 +6,17 @@ param(
     [string] $PostgresZip,
     [string] $ChineseMessages,
     [string] $Go = 'go.exe',
-    [string] $InnoCompiler = (Join-Path $env:LOCALAPPDATA 'Programs/Inno Setup 6/ISCC.exe')
+    [string] $InnoCompiler = (Join-Path $env:LOCALAPPDATA 'Programs/Inno Setup 6/ISCC.exe'),
+    # Inno limits the installer ProductVersion resource to 50 characters.
+    [ValidateLength(1, 50)]
+    [ValidateScript({
+        $version = [regex]::Match($_, '\A(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-(?<pre>[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?\z')
+        if (-not $version.Success -or $version.Groups['pre'].Value -match '(^|\.)0[0-9]+(\.|$)') {
+            throw 'AppVersion must be a semantic version without a leading v.'
+        }
+        $true
+    })]
+    [string] $AppVersion
 )
 
 $ErrorActionPreference = 'Stop'
@@ -112,8 +122,11 @@ with zipfile.ZipFile(sys.argv[1]) as archive:
 $unpack | & python - $postgres (Join-Path $payload 'postgres')
 if ($LASTEXITCODE -ne 0) { throw 'PostgreSQL payload extraction failed.' }
 
-Invoke-BuildTool $InnoCompiler @('/Qp', "/DPayloadDir=$payload", "/DInstallerOutputDir=$out", "/DChineseMessages=$locale",
-    (Join-Path $PSScriptRoot 'setup.iss'))
+$installerArguments = @('/Qp', "/DPayloadDir=$payload", "/DInstallerOutputDir=$out", "/DChineseMessages=$locale")
+if ($AppVersion) {
+    $installerArguments += "/DAppVersion=$AppVersion"
+}
+Invoke-BuildTool $InnoCompiler ($installerArguments + (Join-Path $PSScriptRoot 'setup.iss'))
 $installer = Join-Path $out 'Light-Agent-Evolver-Windows-x64-Setup.exe'
 if (-not (Test-Path -LiteralPath $installer -PathType Leaf)) { throw 'No Windows installer was produced.' }
 $hash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()

@@ -16,9 +16,10 @@ import (
 )
 
 type automaticSettings struct {
-	Trial        string `json:"trial_config"`
-	Research     string `json:"research_config"`
-	ArtifactRoot string `json:"artifact_root"`
+	Trial         string `json:"trial_config"`
+	Research      string `json:"research_config"`
+	ArtifactRoot  string `json:"artifact_root"`
+	ApprovalInbox string `json:"approval_inbox,omitempty"`
 }
 
 type automaticResearch struct {
@@ -107,6 +108,18 @@ func newAutomaticResearch(e engine, filename string) (*automaticResearch, error)
 	if err := worker.research.validate(); err != nil {
 		return nil, err
 	}
+	if settings.ApprovalInbox != "" {
+		if err := checkApprovalInbox(settings.ApprovalInbox); err != nil {
+			return nil, err
+		}
+		registry, err := newSourceRegistry(true)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := evaluationPublicKey(registry); err != nil {
+			return nil, err
+		}
+	}
 	return worker, nil
 }
 
@@ -166,6 +179,14 @@ func (a automaticResearch) claim(ctx context.Context) (researchJob, error) {
 }
 
 func (a automaticResearch) work(ctx context.Context) {
+	if a.settings.ApprovalInbox != "" {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			a.workSourcePublications(ctx)
+		}()
+		defer func() { <-done }()
+	}
 	tick := time.NewTicker(30 * time.Second)
 	defer tick.Stop()
 	for ctx.Err() == nil {
@@ -320,7 +341,12 @@ func (a automaticResearch) readJob(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	var data []byte
-	err = a.db.QueryRow(req.Context(), `SELECT to_jsonb(j) FROM evolution_research_job j WHERE run_id=$1`, id).Scan(&data)
+	err = a.db.QueryRow(req.Context(), `SELECT to_jsonb(j) || jsonb_build_object('source_publication',
+		CASE WHEN p.run_id IS NOT NULL THEN jsonb_build_object('attempts',p.attempts,'candidate_release',p.candidate_release,
+			'github_dispatched',p.github_dispatched,'completed_at',p.completed_at,'next_attempt',p.next_attempt,
+			'last_error',p.last_error) END)
+		FROM evolution_research_job j LEFT JOIN evolution_research_publication p ON p.run_id=j.run_id
+		WHERE j.run_id=$1`, id).Scan(&data)
 	if errors.Is(err, pgx.ErrNoRows) {
 		http.NotFound(w, req)
 		return

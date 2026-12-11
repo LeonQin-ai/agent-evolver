@@ -83,6 +83,8 @@ GitHub Actions 在临时 Linux/KVM 主机验证了冷启动、手动和按需恢
 
 签名发布从已审批的源码制品开始。关于两个运行实例如何验证构建签名、持续提供就绪信息以及如何执行真实流量切换，见 [运行实例适配器](deployment/cmd/evolver-origin/README.md) 和 [流量部署](deployment/README.md)。
 
+已通过独立签字的源码候选可自动触发 Windows 安装包构建。GitHub Actions 通过集成测试并核对发布资源后发布预览版本。[自动发版配置](docs/research.md#从每日源码实验自动发布-github-版本)
+
 ## 能力与运维
 
 <a name="接入-light-agent"></a>

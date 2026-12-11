@@ -208,6 +208,8 @@ func fixtureMeasurements(archive string, output io.Writer) error {
 }
 
 func testTrialPipeline(t *testing.T, ctx context.Context, config trialConfig, plan researchPlan) {
+	t.Setenv(githubReleaseRepositoryEnv, "")
+	t.Setenv(githubReleaseTokenEnv, "")
 	t.Helper()
 	python, err := exec.LookPath("python")
 	if err != nil {
@@ -295,6 +297,9 @@ func testTrialPipeline(t *testing.T, ctx context.Context, config trialConfig, pl
 	if err := runPublishCommand(ctx, args, &result); err != nil || !strings.Contains(result.String(), "candidate_release") {
 		t.Fatalf("publish: %s %v", result.String(), err)
 	}
+	t.Run("scheduled source approval", func(t *testing.T) {
+		verifyAutomaticSourcePublication(t, config, experiment, key, evaluator, approval)
+	})
 	if err := os.WriteFile(filepath.Join(experiment, "baseline.tar"), []byte("changed"), 0600); err != nil {
 		t.Fatal(err)
 	}

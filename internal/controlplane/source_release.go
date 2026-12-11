@@ -133,23 +133,9 @@ func (r sourceRegistry) open(id string) (signedRelease, *os.File, error) {
 	if err := readJSONFile(filepath.Join(dir, "release.json"), 64<<10, &envelope); err != nil {
 		return envelope, nil, err
 	}
-	public := r.key.Public().(ed25519.PublicKey)
-	if envelope.ID != id || releaseHash(envelope.Manifest) != id || !ed25519.Verify(public, envelope.Manifest, envelope.Signature) ||
-		!public.Equal(ed25519.PublicKey(envelope.PublicKey)) {
-		return envelope, nil, errors.New("source release hash or signature invalid")
-	}
-	var manifest sourceManifest
-	if err := strictJSON(envelope.Manifest, &manifest); err != nil {
+	manifest, err := verifySourceEnvelope(id, envelope, r.key.Public().(ed25519.PublicKey))
+	if err != nil {
 		return envelope, nil, err
-	}
-	if manifest.Schema != 1 || manifest.Kind != "source-experiment" ||
-		(manifest.Role != "baseline" && manifest.Role != "candidate") || !commitID.MatchString(manifest.BaseCommit) ||
-		!sha256ID.MatchString(manifest.ArtifactSHA256) || !sha256ID.MatchString(manifest.SuiteSHA256) ||
-		!sha256ID.MatchString(manifest.EvaluationSHA256) ||
-		(manifest.Role == "candidate" && (!identifier.MatchString(manifest.CandidateID) ||
-			!sha256ID.MatchString(manifest.BaselineSHA256) || manifest.BaselineSHA256 == manifest.ArtifactSHA256)) ||
-		(manifest.Role == "baseline" && (manifest.CandidateID != "" || manifest.BaselineSHA256 != "")) {
-		return envelope, nil, errors.New("source release content invalid")
 	}
 	archive, err := os.Open(filepath.Join(dir, "artifact.tar"))
 	if err != nil {
@@ -160,6 +146,27 @@ func (r sourceRegistry) open(id string) (signedRelease, *os.File, error) {
 		return envelope, nil, errors.New("source release archive digest invalid")
 	}
 	return envelope, archive, nil
+}
+
+func verifySourceEnvelope(id string, envelope signedRelease, public ed25519.PublicKey) (sourceManifest, error) {
+	var manifest sourceManifest
+	if len(public) != ed25519.PublicKeySize || envelope.ID != id || releaseHash(envelope.Manifest) != id ||
+		!public.Equal(ed25519.PublicKey(envelope.PublicKey)) || !ed25519.Verify(public, envelope.Manifest, envelope.Signature) {
+		return manifest, errors.New("source release hash or signature invalid")
+	}
+	if err := strictJSON(envelope.Manifest, &manifest); err != nil {
+		return manifest, err
+	}
+	if manifest.Schema != 1 || manifest.Kind != "source-experiment" ||
+		(manifest.Role != "baseline" && manifest.Role != "candidate") || !commitID.MatchString(manifest.BaseCommit) ||
+		!sha256ID.MatchString(manifest.ArtifactSHA256) || !sha256ID.MatchString(manifest.SuiteSHA256) ||
+		!sha256ID.MatchString(manifest.EvaluationSHA256) ||
+		(manifest.Role == "candidate" && (!identifier.MatchString(manifest.CandidateID) ||
+			!sha256ID.MatchString(manifest.BaselineSHA256) || manifest.BaselineSHA256 == manifest.ArtifactSHA256)) ||
+		(manifest.Role == "baseline" && (manifest.CandidateID != "" || manifest.BaselineSHA256 != "")) {
+		return manifest, errors.New("source release content invalid")
+	}
+	return manifest, nil
 }
 
 func (r sourceRegistry) verify(ctx context.Context, id string) error {
@@ -173,7 +180,7 @@ func (r sourceRegistry) verify(ctx context.Context, id string) error {
 	return err
 }
 
-func (r sourceRegistry) register(mux *http.ServeMux, token, platformToken string) {
+func (r sourceRegistry) register(mux *http.ServeMux, token string, readTokens ...string) {
 	endpoint := func(artifact bool) http.HandlerFunc {
 		return func(w http.ResponseWriter, req *http.Request) {
 			id := req.PathValue("id")
@@ -201,6 +208,6 @@ func (r sourceRegistry) register(mux *http.ServeMux, token, platformToken string
 			http.ServeContent(w, req, id+".tar", info.ModTime(), file)
 		}
 	}
-	mux.HandleFunc("GET /v1/code-releases/{id}", authorizedOperator(token, endpoint(false), platformToken))
-	mux.HandleFunc("GET /v1/code-releases/{id}/artifact", authorizedOperator(token, endpoint(true), platformToken))
+	mux.HandleFunc("GET /v1/code-releases/{id}", authorizedOperator(token, endpoint(false), readTokens...))
+	mux.HandleFunc("GET /v1/code-releases/{id}/artifact", authorizedOperator(token, endpoint(true), readTokens...))
 }

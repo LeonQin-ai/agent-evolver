@@ -1,0 +1,394 @@
+name: Evolved Windows release
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_id:
+        description: Signed source candidate release ID
+        required: true
+        type: string
+      publish:
+        description: Publish a prerelease after the Windows build is verified
+        default: true
+        type: boolean
+
+permissions: {}
+
+concurrency:
+  group: evolved-windows-${{ inputs.source_id }}
+  cancel-in-progress: false
+
+jobs:
+  verify-source:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      bundle_id: ${{ steps.upload.outputs.artifact-id }}
+      source_id: ${{ steps.source.outputs.source_id }}
+      base_commit: ${{ steps.source.outputs.base_commit }}
+      app_version: ${{ steps.source.outputs.app_version }}
+      tag: ${{ steps.source.outputs.tag }}
+      artifact_sha256: ${{ steps.source.outputs.artifact_sha256 }}
+      envelope_sha256: ${{ steps.source.outputs.envelope_sha256 }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Verify signed candidate and pin source identity
+        id: source
+        shell: bash
+        env:
+          SOURCE_ID: ${{ inputs.source_id }}
+          REGISTRY: ${{ vars.EVOLVER_SOURCE_REGISTRY_URL }}
+          PUBLIC_KEY: ${{ vars.EVOLVER_SOURCE_RELEASE_PUBLIC_KEY }}
+          EVOLVER_SOURCE_REGISTRY_TOKEN: ${{ secrets.EVOLVER_SOURCE_REGISTRY_TOKEN }}
+          GOTOOLCHAIN: local
+          GOFLAGS: -mod=readonly
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_ID" =~ ^[0-9a-f]{64}$ ]]
+          [[ -n "$REGISTRY" && -n "$PUBLIC_KEY" && -n "$EVOLVER_SOURCE_REGISTRY_TOKEN" ]]
+          bundle="$RUNNER_TEMP/evolved-source"
+          summary=$(go run ./deployment/cmd/evolver-github-release fetch \
+            -registry "$REGISTRY" -public-key "$PUBLIC_KEY" -source-id "$SOURCE_ID" -out "$bundle")
+          source_id=$(jq -er '.source_id | strings' <<< "$summary")
+          base=$(jq -er '.base_commit | strings' <<< "$summary")
+          version=$(jq -er '.app_version | strings' <<< "$summary")
+          tag=$(jq -er '.tag | strings' <<< "$summary")
+          artifact_sha=$(jq -er '.artifact_sha256 | strings' <<< "$summary")
+          [[ "$source_id" == "$SOURCE_ID" && "$base" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$version" == "0.1.0-evolved.r${source_id:0:16}" && "$tag" == "v0.1.0-evolved.r$source_id" ]]
+          [[ "$artifact_sha" =~ ^[0-9a-f]{64}$ ]]
+          (cd "$bundle" && printf '%s  artifact.tar\n' "$artifact_sha" | sha256sum --check --strict)
+          envelope_sha=$(sha256sum "$bundle/release.json" | cut -d' ' -f1)
+          {
+            printf 'source_id=%s\n' "$source_id"
+            printf 'base_commit=%s\n' "$base"
+            printf 'app_version=%s\n' "$version"
+            printf 'tag=%s\n' "$tag"
+            printf 'artifact_sha256=%s\n' "$artifact_sha"
+            printf 'envelope_sha256=%s\n' "$envelope_sha"
+          } >> "$GITHUB_OUTPUT"
+      - name: Retain verified source bundle
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: evolved-source-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/evolved-source/release.json
+            ${{ runner.temp }}/evolved-source/artifact.tar
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+  build-windows:
+    needs: verify-source
+    runs-on: windows-2022
+    timeout-minutes: 50
+    permissions:
+      contents: read
+    outputs:
+      installer_id: ${{ steps.upload.outputs.artifact-id }}
+      installer_sha256: ${{ steps.installer.outputs.installer_sha256 }}
+    env:
+      SOURCE_ID: ${{ needs.verify-source.outputs.source_id }}
+      BASE_COMMIT: ${{ needs.verify-source.outputs.base_commit }}
+      APP_VERSION: ${{ needs.verify-source.outputs.app_version }}
+      SOURCE_SHA: ${{ needs.verify-source.outputs.artifact_sha256 }}
+      ENVELOPE_SHA: ${{ needs.verify-source.outputs.envelope_sha256 }}
+      GOTOOLCHAIN: local
+      GOFLAGS: -mod=readonly
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          path: evolver-release-src
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: LeonQin-ai/light-agent
+          ref: ${{ needs.verify-source.outputs.base_commit }}
+          path: light-agent-native
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: evolver-release-src/go.mod
+          cache: false
+      - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v6.1.0
+        with:
+          python-version: '3.12'
+      - name: Download exact verified source bundle
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          artifact-ids: ${{ needs.verify-source.outputs.bundle_id }}
+          path: ${{ runner.temp }}/evolved-source
+          merge-multiple: true
+      - name: Check digest and apply signed overlay to pinned clean checkout
+        shell: pwsh
+        working-directory: evolver-release-src
+        env:
+          PUBLIC_KEY: ${{ vars.EVOLVER_SOURCE_RELEASE_PUBLIC_KEY }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $bundle = Join-Path $env:RUNNER_TEMP 'evolved-source'
+          $companion = Join-Path $env:GITHUB_WORKSPACE 'light-agent-native'
+          $head = git -C $companion rev-parse HEAD
+          if ($head -cne $env:BASE_COMMIT) { throw 'Companion checkout does not match the approved base commit.' }
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $bundle 'release.json')).Hash -ine $env:ENVELOPE_SHA) {
+            throw 'The signed release envelope changed.'
+          }
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $bundle 'artifact.tar')).Hash -ine $env:SOURCE_SHA) {
+            throw 'The approved source archive changed.'
+          }
+          go run ./deployment/cmd/evolver-github-release apply -bundle $bundle -public-key $env:PUBLIC_KEY -source-id $env:SOURCE_ID -checkout $companion
+      - name: Verify control plane
+        shell: pwsh
+        working-directory: evolver-release-src
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          go test -count=1 ./...
+          go vet ./...
+          python -B -m unittest discover -s evaluation -v
+      - name: Verify native candidate
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          & ./light-agent-native/backend/build.ps1 cli
+          & ./light-agent-native/backend/build.ps1 test
+          & ./light-agent-native/backend/build/light-agent-test.exe --evolver-native-retry
+          & ./light-agent-native/backend/build/light-agent-test.exe --openai-request
+          $env:COA_EVOLVER_TEST_BINARY = (Resolve-Path light-agent-native/backend/build/light-agent.exe).Path
+          python -B light-agent-native/backend/tests/test_evolver_lessons_e2e.py -v
+          python -B light-agent-native/backend/tests/test_trace_cursor_e2e.py -v
+          python -B light-agent-native/backend/tests/test_evolution_overview_e2e.py -v
+          $origin = Join-Path $env:RUNNER_TEMP 'evolver-origin.exe'
+          Push-Location (Join-Path $env:GITHUB_WORKSPACE 'evolver-release-src')
+          try {
+            go build -o $origin ./deployment/cmd/evolver-origin
+            python -B -m examples.native.origin --origin $origin --light-agent $env:COA_EVOLVER_TEST_BINARY
+          } finally { Pop-Location }
+      - name: Install pinned Inno Setup compiler
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $bootstrap = Join-Path $env:RUNNER_TEMP 'innosetup-6.7.4.exe'
+          curl.exe --location --fail --silent --show-error --retry 2 --output $bootstrap https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $bootstrap).Hash -ine 'a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c') {
+            throw 'Inno Setup compiler checksum does not match its pinned release asset.'
+          }
+          $destination = Join-Path $env:RUNNER_TEMP 'evolver-inno'
+          $arguments = @('/CURRENTUSER', '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', ('/DIR="' + $destination + '"'))
+          $result = Start-Process -FilePath $bootstrap -ArgumentList $arguments -Wait -PassThru -WindowStyle Hidden
+          if ($result.ExitCode -ne 0 -or !(Test-Path -LiteralPath (Join-Path $destination 'ISCC.exe') -PathType Leaf)) {
+            throw 'Inno Setup installation failed.'
+          }
+      - name: Build Windows installer and verify checksum
+        id: installer
+        shell: pwsh
+        working-directory: evolver-release-src
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $output = Join-Path $env:RUNNER_TEMP 'evolved-windows'
+          $compiler = Join-Path $env:RUNNER_TEMP 'evolver-inno/ISCC.exe'
+          $stageRoot = Join-Path $env:RUNNER_TEMP 'evolved-build-staging'
+          New-Item -ItemType Directory -Path $stageRoot | Out-Null
+          $arguments = @{
+            LightAgent = (Join-Path $env:GITHUB_WORKSPACE 'light-agent-native')
+            OutputDir = $output
+            InnoCompiler = $compiler
+            StagingRoot = $stageRoot
+            AppVersion = $env:APP_VERSION
+          }
+          & ./installer/windows/build.ps1 @arguments
+          $stages = @(Get-ChildItem -LiteralPath $stageRoot -Directory -Filter 'light-agent-evolver-build-*')
+          if ($stages.Count -ne 1) { throw 'Expected one installer staging directory.' }
+          foreach ($binary in @('agent-evolver.exe', 'light-agent-evolver.exe')) {
+            $binaryPath = Join-Path $stages[0].FullName "payload/$binary"
+            $metadata = go version -m $binaryPath
+            $revision = $metadata | Select-String "^\s*build\s+vcs\.revision=$($env:GITHUB_SHA)$" -Quiet
+            $clean = $metadata | Select-String '^\s*build\s+vcs\.modified=false$' -Quiet
+            if (!$revision -or !$clean) { throw "Unexpected Go build revision or dirty checkout in $binary." }
+          }
+          $name = 'Light-Agent-Evolver-Windows-x64-Setup.exe'
+          $path = Join-Path $output $name
+          $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash.ToLowerInvariant()
+          $checksum = (Get-Content -LiteralPath "$path.sha256" -Raw).TrimEnd()
+          if ($checksum -cne "$digest  $name") { throw 'The generated installer checksum does not match.' }
+          "installer_sha256=$digest" >> $env:GITHUB_OUTPUT
+      - name: Retain tested Windows installer
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: evolved-windows-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/evolved-windows/Light-Agent-Evolver-Windows-x64-Setup.exe
+            ${{ runner.temp }}/evolved-windows/Light-Agent-Evolver-Windows-x64-Setup.exe.sha256
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+  publish-release:
+    if: inputs.publish && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    needs: [verify-source, build-windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download exact verified source bundle
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          artifact-ids: ${{ needs.verify-source.outputs.bundle_id }}
+          path: ${{ runner.temp }}/source
+          merge-multiple: true
+      - name: Download exact tested Windows installer
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          artifact-ids: ${{ needs.build-windows.outputs.installer_id }}
+          path: ${{ runner.temp }}/windows
+          merge-multiple: true
+      - name: Recheck artifact digests and write release provenance
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.verify-source.outputs.tag }}
+          APP_VERSION: ${{ needs.verify-source.outputs.app_version }}
+          SOURCE_ID: ${{ needs.verify-source.outputs.source_id }}
+          BASE_COMMIT: ${{ needs.verify-source.outputs.base_commit }}
+          SOURCE_SHA: ${{ needs.verify-source.outputs.artifact_sha256 }}
+          ENVELOPE_SHA: ${{ needs.verify-source.outputs.envelope_sha256 }}
+          INSTALLER_SHA: ${{ needs.build-windows.outputs.installer_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_ID" =~ ^[0-9a-f]{64}$ && "$BASE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{64}$ && "$ENVELOPE_SHA" =~ ^[0-9a-f]{64}$ && "$INSTALLER_SHA" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$APP_VERSION" == "0.1.0-evolved.r${SOURCE_ID:0:16}" && "$RELEASE_TAG" == "v0.1.0-evolved.r$SOURCE_ID" ]]
+          installer=Light-Agent-Evolver-Windows-x64-Setup.exe
+          (
+            cd "$RUNNER_TEMP/source"
+            printf '%s  artifact.tar\n%s  release.json\n' "$SOURCE_SHA" "$ENVELOPE_SHA" | sha256sum --check --strict
+          )
+          (
+            cd "$RUNNER_TEMP/windows"
+            printf '%s  %s\n' "$INSTALLER_SHA" "$installer" | sha256sum --check --strict
+            checksum=$(tr -d '\r' < "$installer.sha256")
+            [[ "$checksum" == "$INSTALLER_SHA  $installer" ]]
+          )
+          jq -n --arg evolver_commit "$GITHUB_SHA" --arg source_id "$SOURCE_ID" \
+            --arg light_agent_base_commit "$BASE_COMMIT" --arg source_archive_sha256 "$SOURCE_SHA" \
+            --arg source_envelope_sha256 "$ENVELOPE_SHA" --arg installer_sha256 "$INSTALLER_SHA" \
+            --arg release_tag "$RELEASE_TAG" --arg app_version "$APP_VERSION" \
+            '{schema: 1, $evolver_commit, $source_id, $light_agent_base_commit, $source_archive_sha256, $source_envelope_sha256, $installer_sha256, $release_tag, $app_version}' \
+            > "$RUNNER_TEMP/release-provenance.json"
+          jq -e '.schema == 1' "$RUNNER_TEMP/release-provenance.json" >/dev/null
+          {
+            printf '%s\n\n' 'Tested Windows x64 prerelease'
+            printf -- '- Agent Evolver commit %s\n' "$GITHUB_SHA"
+            printf -- '- Light Agent base commit %s\n' "$BASE_COMMIT"
+            printf -- '- Independently approved source %s\n' "$SOURCE_ID"
+            printf '\n'
+            printf '%s\n' 'The Windows installer is unsigned. Its SHA-256, the signed source envelope, the source overlay, and their provenance are attached.'
+            printf '\n<!-- evolver-release-v1 %s %s -->\n' "$SOURCE_ID" "$GITHUB_SHA"
+          } > "$RUNNER_TEMP/evolved-release-notes.md"
+      - name: Upload a draft and publish after server digest verification
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.verify-source.outputs.tag }}
+          SOURCE_ID: ${{ needs.verify-source.outputs.source_id }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_ID" =~ ^[0-9a-f]{64}$ && "$RELEASE_TAG" == "v0.1.0-evolved.r$SOURCE_ID" ]]
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          endpoint="repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG"
+          if ! gh api --silent "$endpoint" 2>/dev/null; then
+            gh api --silent --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+              -f "ref=refs/tags/$RELEASE_TAG" -f "sha=$GITHUB_SHA"
+          fi
+          [[ "$(gh api "$endpoint" --jq 'select(.object.type=="commit") | .object.sha')" == "$GITHUB_SHA" ]]
+          assets=(
+            "$RUNNER_TEMP/windows/Light-Agent-Evolver-Windows-x64-Setup.exe"
+            "$RUNNER_TEMP/windows/Light-Agent-Evolver-Windows-x64-Setup.exe.sha256"
+            "$RUNNER_TEMP/source/release.json"
+            "$RUNNER_TEMP/source/artifact.tar"
+            "$RUNNER_TEMP/release-provenance.json"
+          )
+          expected=$(
+            for asset in "${assets[@]}"; do
+              digest=$(sha256sum "$asset" | cut -d' ' -f1)
+              printf '%s\tsha256:%s\n' "${asset##*/}" "$digest"
+            done | jq -Rn '[inputs | split("\t") | {name: .[0], digest: .[1]}] | sort_by(.name)'
+          )
+          find_release() {
+            gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+              jq -c --arg tag "$RELEASE_TAG" '[.[][] | select(.tag_name == $tag)] | if length <= 1 then .[0] else error("duplicate release tag") end'
+          }
+          release=$(find_release)
+          if [[ "$release" == null ]]; then
+            gh release create "$RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY" --verify-tag --draft --prerelease --latest=false \
+              --title "Light Agent Evolver $RELEASE_TAG" --notes-file "$RUNNER_TEMP/evolved-release-notes.md"
+            release=$(find_release)
+          fi
+          release_id=$(jq -er '.id | numbers' <<< "$release")
+          [[ "$release_id" =~ ^[0-9]+$ ]]
+          list_assets() {
+            gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases/$release_id/assets?per_page=100" |
+              jq -c '[.[][] | {name, digest, state}] | sort_by(.name)'
+          }
+          exact_assets() {
+            jq -e --argjson expected "$expected" \
+              'all(.[]; .state == "uploaded") and (map({name, digest}) == $expected)' >/dev/null
+          }
+          remote=$(list_assets)
+          if jq -e '.draft == false' <<< "$release" >/dev/null; then
+            if ! exact_assets <<< "$remote"; then
+              echo 'Existing published release assets differ from the verified build.'
+              exit 1
+            fi
+            jq -er '.html_url' <<< "$release"
+            exit 0
+          fi
+          marker="<!-- evolver-release-v1 $SOURCE_ID $GITHUB_SHA -->"
+          jq -e --arg marker "$marker" \
+            '.draft == true and .prerelease == true and .author.login == "github-actions[bot]" and (.body | contains($marker))' \
+            <<< "$release" >/dev/null
+          if ! jq -e --argjson expected "$expected" \
+            'all(.[]; . as $remote | .state == "uploaded" and any($expected[]; .name == $remote.name and .digest == $remote.digest))' \
+            <<< "$remote" >/dev/null; then
+            echo 'Existing draft assets differ from the verified build. The draft was preserved.'
+            exit 1
+          fi
+          missing=()
+          for asset in "${assets[@]}"; do
+            if ! jq -e --arg name "${asset##*/}" 'any(.[]; .name == $name)' <<< "$remote" >/dev/null; then
+              missing+=("$asset")
+            fi
+          done
+          if (( ${#missing[@]} > 0 )); then
+            gh release upload "$RELEASE_TAG" "${missing[@]}" --repo "$GITHUB_REPOSITORY"
+          fi
+          verified=false
+          for attempt in 1 2 3 4 5; do
+            if list_assets | exact_assets; then
+                verified=true
+                break
+            fi
+            sleep 2
+          done
+          if [[ "$verified" != true ]]; then
+            echo 'Release asset digests did not match. The release remains a draft.'
+            exit 1
+          fi
+          [[ "$(gh api "$endpoint" --jq 'select(.object.type=="commit") | .object.sha')" == "$GITHUB_SHA" ]]
+          published_url=$(gh api "repos/$GITHUB_REPOSITORY/releases/$release_id" --method PATCH \
+            -F draft=false -f make_latest=false --jq 'select(.draft == false) | .html_url')
+          [[ "$published_url" == "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$RELEASE_TAG" ]]
+          printf '%s\n' "$published_url"

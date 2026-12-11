@@ -53,6 +53,8 @@ func Run(args []string, stdout io.Writer) error {
 			return runResearchCommand(ctx, args[1:], stdout)
 		case "experiment":
 			return runExperimentCommand(ctx, args[1:], stdout)
+		case "approve-experiment":
+			return runEvaluatorApprovalCommand(ctx, args[1:], stdout)
 		case "publish-experiment":
 			return runPublishCommand(ctx, args[1:], stdout)
 		}
@@ -184,8 +186,17 @@ func Run(args []string, stdout io.Writer) error {
 		return err
 	}
 	platformToken := os.Getenv("EVOLVER_PLATFORM_TOKEN")
+	sourceReadToken := os.Getenv("EVOLVER_SOURCE_REGISTRY_READ_TOKEN")
+	if sourceReadToken != "" {
+		if sourceReleases == nil || len(sourceReadToken) < 32 || sourceReadToken == operatorToken ||
+			sourceReadToken == platformToken || sourceReadToken == evidenceToken ||
+			sourceReadToken == workflowTraining || sourceReadToken == workflowHoldout || sourceReadToken == lessonToken ||
+			sourceReadToken == os.Getenv("LIGHT_AGENT_TOKEN") || sourceReadToken == os.Getenv("EVOLVER_RESEARCH_TOKEN") {
+			return errors.New("EVOLVER_SOURCE_REGISTRY_READ_TOKEN requires a source registry and a separate token of at least 32 bytes")
+		}
+	}
 	if sourceReleases != nil {
-		extensions = append(extensions, func(mux *http.ServeMux) { sourceReleases.register(mux, operatorToken, platformToken) })
+		extensions = append(extensions, func(mux *http.ServeMux) { sourceReleases.register(mux, operatorToken, platformToken, sourceReadToken) })
 	}
 	automatic, err := newAutomaticResearch(e, os.Getenv("EVOLVER_AUTOMATIC_RESEARCH"))
 	if err != nil {

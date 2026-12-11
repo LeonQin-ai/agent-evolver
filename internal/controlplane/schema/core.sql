@@ -140,6 +140,17 @@ CREATE TABLE IF NOT EXISTS evolution_research_job (
     error text
 );
 
+CREATE TABLE IF NOT EXISTS evolution_research_publication (
+    run_id bigint PRIMARY KEY REFERENCES evolution_research_job(run_id),
+    attempts integer NOT NULL CHECK (attempts >= 1),
+    lease_until timestamptz,
+    next_attempt timestamptz,
+    candidate_release text CHECK (candidate_release ~ '^[0-9a-f]{64}$'),
+    github_dispatched boolean NOT NULL DEFAULT false,
+    completed_at timestamptz,
+    last_error text CHECK (last_error IN ('approval_or_source','github_dispatch'))
+);
+
 ALTER TABLE evolution_research_job ADD COLUMN IF NOT EXISTS performance_signal jsonb;
 ALTER TABLE evolution_research_job ADD COLUMN IF NOT EXISTS candidate_versions smallint NOT NULL DEFAULT 0
     CHECK (candidate_versions BETWEEN 0 AND 3);

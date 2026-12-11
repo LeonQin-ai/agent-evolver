@@ -21,16 +21,29 @@ import (
 type researchConfig struct {
 	Endpoint       string   `json:"endpoint"`
 	Model          string   `json:"model"`
+	Protocol       string   `json:"protocol,omitempty"`
 	References     []string `json:"references"`
 	Architecture   bool     `json:"architecture,omitempty"`
 	candidateLimit int
 	priorFindings  []researchFinding
 }
 
+const researchProtocolOpenAI = "openai"
+
 func (r researchConfig) validate() error {
-	if _, err := approvedURL(r.Endpoint, true); err != nil || strings.TrimSpace(r.Model) == "" ||
+	endpoint, err := approvedURL(r.Endpoint, true)
+	if err != nil || strings.TrimSpace(r.Model) == "" ||
 		len(r.Model) > 128 || len(r.References) > 6 {
 		return errors.New("invalid research provider configuration")
+	}
+	switch r.Protocol {
+	case "", "custom":
+	case researchProtocolOpenAI:
+		if !strings.HasSuffix(endpoint.EscapedPath(), "/chat/completions") || endpoint.RawQuery != "" || endpoint.ForceQuery {
+			return errors.New("OpenAI research requires a full /chat/completions endpoint without a query")
+		}
+	default:
+		return errors.New("invalid research provider protocol")
 	}
 	for _, reference := range r.References {
 		if _, err := approvedURL(reference, false); err != nil {
@@ -57,6 +70,86 @@ type researchRequest struct {
 	Repository    *repoIndex        `json:"repository_index,omitempty"`
 	PriorFindings []researchFinding `json:"prior_findings,omitempty"`
 	Instructions  string            `json:"instructions"`
+}
+
+type researchChatMessage struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+type researchChatRequest struct {
+	Model          string                 `json:"model"`
+	Messages       [2]researchChatMessage `json:"messages"`
+	ResponseFormat struct {
+		Type string `json:"type"`
+	} `json:"response_format"`
+}
+
+func nonNullJSON(value json.RawMessage) bool {
+	return len(value) != 0 && !bytes.Equal(bytes.TrimSpace(value), []byte("null"))
+}
+
+func researchChatContent(data []byte) ([]byte, error) {
+	var reply struct {
+		Error   json.RawMessage `json:"error"`
+		Choices []struct {
+			FinishReason string `json:"finish_reason"`
+			Message      struct {
+				Role            string            `json:"role"`
+				Content         string            `json:"content"`
+				Refusal         string            `json:"refusal"`
+				ToolCalls       []json.RawMessage `json:"tool_calls"`
+				ServerToolCalls []json.RawMessage `json:"server_tool_calls"`
+				FunctionCall    json.RawMessage   `json:"function_call"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if json.Unmarshal(data, &reply) != nil || nonNullJSON(reply.Error) || len(reply.Choices) != 1 {
+		return nil, errors.New("invalid OpenAI research response or provider error")
+	}
+	choice := reply.Choices[0]
+	message := choice.Message
+	if choice.FinishReason != "stop" || message.Role != "assistant" || message.Refusal != "" ||
+		len(message.ToolCalls) != 0 || len(message.ServerToolCalls) != 0 || nonNullJSON(message.FunctionCall) ||
+		strings.TrimSpace(message.Content) == "" {
+		return nil, errors.New("OpenAI research response did not finish with one assistant text plan")
+	}
+	return []byte(message.Content), nil
+}
+
+func (r researchConfig) requestPlan(ctx context.Context, client *http.Client, input researchRequest, token string) ([]byte, error) {
+	body, err := json.Marshal(input)
+	if err != nil {
+		return nil, err
+	}
+	if r.Protocol == researchProtocolOpenAI {
+		const example = `Return a JSON object without commentary. Use this shape with actual pinned values from the user message: {"schema":1,"commit":"<commit>","objective":"<objective>","references":[],"alternatives":[{"id":"example","rationale":"<rationale>","edits":[{"path":"<path>","base_sha256":"<digest>","content":"<full text>"}]}]}.`
+		request := researchChatRequest{Model: r.Model, Messages: [2]researchChatMessage{
+			{Role: "system", Content: input.Instructions + " " + example},
+			{Role: "user", Content: string(body)},
+		}}
+		request.ResponseFormat.Type = "json_object"
+		body, err = json.Marshal(request)
+		if err != nil {
+			return nil, err
+		}
+		client.Timeout = 2 * time.Minute
+	}
+	response, err := researchHTTP(ctx, client, http.MethodPost, r.Endpoint, token, body, 16<<20)
+	if r.Protocol != researchProtocolOpenAI {
+		return response, err
+	}
+	if err != nil {
+		var transport *url.Error
+		if errors.As(err, &transport) {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, errors.New("OpenAI research request failed")
+		}
+		return nil, err
+	}
+	return researchChatContent(response)
 }
 
 func runResearchCommand(ctx context.Context, args []string, out io.Writer) error {
@@ -148,7 +241,6 @@ func (r researchConfig) plan(ctx context.Context, c trialConfig, objective, toke
 	if r.Architecture && limit < 2 {
 		return plan, errRunBudget
 	}
-	endpoint, _ := url.Parse(r.Endpoint)
 	temp, err := os.MkdirTemp("", "evolver-research-")
 	if err != nil {
 		return plan, err
@@ -208,15 +300,14 @@ func (r researchConfig) plan(ctx context.Context, c trialConfig, objective, toke
 		input.References = append(input.References, researchSource{u.String(), digest, string(data)})
 		input.ReferencePins = append(input.ReferencePins, u.String()+" sha256:"+digest)
 	}
-	body, err := json.Marshal(input)
-	if err != nil {
-		return plan, err
-	}
-	response, err := researchHTTP(ctx, client, http.MethodPost, endpoint.String(), token, body, 16<<20)
+	response, err := r.requestPlan(ctx, client, input, token)
 	if err != nil {
 		return plan, err
 	}
 	if err := strictJSON(response, &plan); err != nil {
+		if r.Protocol == researchProtocolOpenAI {
+			return plan, errors.New("invalid OpenAI research plan")
+		}
 		return plan, fmt.Errorf("invalid research provider plan: %w", err)
 	}
 	if plan.PriorFindings != nil {
@@ -243,6 +334,9 @@ func (r researchConfig) plan(ctx context.Context, c trialConfig, objective, toke
 		}
 	}
 	if err := validatePlan(ctx, c, w, plan); err != nil {
+		if r.Protocol == researchProtocolOpenAI {
+			return plan, errors.New("OpenAI research plan failed local validation")
+		}
 		return plan, err
 	}
 	return plan, nil

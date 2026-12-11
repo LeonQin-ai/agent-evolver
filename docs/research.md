@@ -32,6 +32,8 @@ go run . format-patch -repo ../light-agent -path backend/src/runtime/tasklog.c
 
 可以手写 `plan.json`，或连接一个研究服务生成方案。可选的研究配置包括 `endpoint`、`model` 以及 `references` HTTPS 地址列表。控制面将固定提交、批准的文件内容及其摘要、目标和参考资料发送到配置的服务。可通过 `EVOLVER_RESEARCH_TOKEN` 提供 Bearer token。研究服务需接受 JSON POST，直接返回以下格式，`references` 需回显请求的 `reference_pins`。
 
+直连 DeepSeek 时，研究配置可使用 `{"protocol":"openai","endpoint":"https://api.deepseek.com/chat/completions","model":"deepseek-flash","references":[]}`。`EVOLVER_RESEARCH_TOKEN` 从进程环境提供。控制面请求 JSON 方案并逐项校对提交、文件摘要、可修改范围和参考资料。
+
 ```json
 {
   "schema": 1,
@@ -70,6 +72,23 @@ agent-evolver publish-experiment -config trial.json -out trial-result -signature
 ```
 
 发布时重新运行评测、校验独立签名，并确认拟发布归档的摘要与评测证据一致。配置同一制品库的控制面通过 `GET /v1/code-releases/{id}` 提供签名清单，通过 `GET /v1/code-releases/{id}/artifact` 提供源码归档。受控构建流程从已验签归档构建目标可执行文件。独立构建签名可以绑定源制品、可执行文件和目标平台。运行实例在启动前校验实际二进制，并通过就绪接口提供签名和制品摘要。[运行实例与独立构建签名](../deployment/cmd/evolver-origin/README.md)
+
+## 从每日源码实验自动发布 GitHub 版本
+
+1. 在 Evolver 设置 `EVOLVER_GITHUB_RELEASE_REPOSITORY=LeonQin-ai/agent-evolver`，用 `EVOLVER_GITHUB_RELEASE_TOKEN` 提供仅对目标仓库具有 Actions 写入权限的令牌。成功签名登记的候选会触发 `main` 上的 `evolved-release.yml`。
+2. 通过 HTTPS 代理向 GitHub runner 提供源码制品库的两个 `GET /v1/code-releases/…` 接口。把代理基址和制品库的 Base64 Ed25519 公钥分别写入仓库变量 `EVOLVER_SOURCE_REGISTRY_URL` 和 `EVOLVER_SOURCE_RELEASE_PUBLIC_KEY`。在仓库 Secret `EVOLVER_SOURCE_REGISTRY_TOKEN` 保存与控制面 `EVOLVER_SOURCE_REGISTRY_READ_TOKEN` 一致的独立只读令牌。
+3. 要让每日研究在获得独立签名后自动入队，在 `EVOLVER_AUTOMATIC_RESEARCH` 配置中添加 `approval_inbox`，指向一个已存在的绝对目录。独立评测方将 Base64 分离签名写成 `run-<run_id>.sig`。签名对应该次实验的 `approval.json` 原始字节。`GET /v1/runs/{id}/research-job` 的 `source_publication` 可查看候选 ID、触发与重试状态。
+
+独立评测主机可以用系统定时任务运行下面的单次扫描。为该进程设置 `EVOLVER_EVALUATOR_SIGNING_SEED`，并在控制面通过 `EVOLVER_EVALUATION_PUBLIC_KEY` 固定对应公钥。评测主机读取已完成的研究归档，使用自己的可信配置启动新的沙箱复测。候选再次达标、源码及套件摘要一致时才写入签名。控制面收到签名后登记源码并触发 Actions，GitHub 发布结果可在对应工作流运行中确认。
+
+```sh
+agent-evolver approve-experiment -config /etc/evolver/independent-trial.json \
+  -watch-root /srv/evolver/research -inbox /srv/evolver/approvals
+```
+
+Actions 验签并校验源码归档，在固定的 Light Agent 基线提交上应用已批准的 C 源码变更。Windows 构建任务运行控制面和原生集成测试，构建安装器并计算 SHA-256。发布任务验证上传资源的摘要，再把草稿公开为 GitHub 预发布。标签包含完整源码发布 ID，安装包内显示该 ID 的短版本。GitHub 标签指向受信 Evolver 构建提交，发布资源里的 `artifact.tar`、`release.json` 和 `release-provenance.json` 标识安装器实际使用的 Light Agent 源码。
+
+可从 GitHub Actions 手动运行 `Evolved Windows release`，传入已登记的 `source_id` 并关闭 `publish`，验证候选、测试和打包。需要重试时使用同一 `source_id`，发布步骤会核对已有标签和资源摘要。Windows 安装器当前未做 Authenticode 签名。
 
 ## 影子部署、灰度和回滚
 
