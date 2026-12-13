@@ -165,6 +165,8 @@ jobs:
           & ./light-agent-native/backend/build.ps1 test
           & ./light-agent-native/backend/build/light-agent-test.exe --evolver-native-retry
           & ./light-agent-native/backend/build/light-agent-test.exe --openai-request
+          & ./light-agent-native/backend/build/light-agent-test.exe --windows-shell-routing
+          & ./light-agent-native/backend/build/light-agent-test.exe --fast-shell-recovery
           $env:COA_EVOLVER_TEST_BINARY = (Resolve-Path light-agent-native/backend/build/light-agent.exe).Path
           python -B light-agent-native/backend/tests/test_evolver_lessons_e2e.py -v
           python -B light-agent-native/backend/tests/test_trace_cursor_e2e.py -v
