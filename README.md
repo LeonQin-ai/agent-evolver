@@ -2,7 +2,27 @@
 
 Agent Evolver 是 Light Agent 的自进化控制面。它从真实任务轨迹发现重复故障和性能变化，用独立证据评估改进，再按配置签名启用能力或交付候选代码。Light Agent 的「进化记录」显示每日运行、验证结果和已生效的变化。
 
-[设计文档](DESIGN.md) · [接入与运维](docs/operations.md) · [实验与发布](docs/research.md) · [Demo](#demo)
+[自进化截图](#桌面每日自进化) · [DeepSeek 实录](#windows-原生桌面实录) · [快速开始](#快速开始) · [设计文档](DESIGN.md) · [接入与运维](docs/operations.md) · [实验与发布](docs/research.md)
+
+## 桌面每日自进化
+
+**同一条读取 `checklist.txt` 的请求，第一次报错，第二次读出了清单。** 两次都遇到了临时文件锁。两次请求之间，Evolver 通过每日评估启用了自动重试。点击截图可查看原图。
+
+| 21:05 · 进化前 | 21:07 · 进化后 |
+| --- | --- |
+| [![第一次读取 checklist.txt，聊天显示任务未完成](docs/demos/windows-retry-2026-12-06-before.png)](docs/demos/windows-retry-2026-12-06-before.png) | [![再次发送相同请求，Light Agent 返回发布验收清单，并标明自动重试成功](docs/demos/windows-retry-2026-12-06-after.png)](docs/demos/windows-retry-2026-12-06-after.png) |
+| 回复「File checklist.txt is not available.」 | 读出清单，回复下方显示「本次任务自动重试后成功读取文件」。 |
+
+<details>
+<summary>查看两次请求之间的进化记录 · 4 个失败样本全部恢复，自动重试已开启</summary>
+
+2026 年 12 月 6 日 21:07，每日评估回放了 4 个同类失败样本，全部恢复成功。Evolver 随后自动签名并启用重试策略。符合条件的文件读取遇到临时错误时，Light Agent 最多再试一次。
+
+![进化记录显示文件读取自动重试已开启，4/4 个同类失败样本恢复成功，每日评估完成 10/10 个阶段](docs/demos/windows-retry-2026-12-06-enabled.png)
+
+</details>
+
+这组 Windows 桌面截图来自[受控演示](examples/desktop/retry.py)。脚本通过本地测试规划器发起读取，用文件锁复现临时错误，获准重试后释放锁。
 
 ## 系统如何运行
 
@@ -55,25 +75,33 @@ go run .
 
 ### Windows 原生桌面实录
 
-2026 年 12 月 10 日 22:02（北京时间），本机 Windows 的 Light Agent 桌面通过官方 `deepseek-flash` 调用工作流。实录先展示「待启用」，再展示每日评估自动签名发布后的「已启用」和独立验证得分 `0/4 → 4/4`。最后在聊天中运行工作流，得到 `daily review` 和本次执行的发布 ID。视频剪去了部分等待时间。[观看 73 秒实录](docs/demos/windows-native-deepseek-2026-12-10.mp4) · [本机验收报告](docs/demos/local-windows-deepseek-2026-12-10.json)
+**Light Agent 学会了怎样规范标签。** 发布前，`deepseek-flash` 在 Windows 桌面调用 `normalize-label` 工作流时任务失败（`FAILED`）。2026 年 12 月 10 日 22:02（北京时间），Evolver 在每日评估中从 4 个训练样例学到两个步骤，先去掉首尾空格，再转成小写。
 
-[![Light Agent 进化记录显示工作流已启用，四条独立验证样本全部匹配](docs/demos/windows-native-deepseek-2026-12-10.png)](docs/demos/windows-native-deepseek-2026-12-10.mp4)
+| 00:03 · 评估前待启用 | 00:27 · 评估后自动发布 |
+| --- | --- |
+| [![进化记录中 normalize-label 待启用，尚无每日评估记录](docs/demos/windows-native-deepseek-2026-12-10.png)](docs/demos/windows-native-deepseek-2026-12-10.png) | [![进化记录显示 normalize-label 已启用，独立验证原方案匹配 0/4，候选方案匹配 4/4](docs/demos/windows-native-deepseek-2026-12-10-enabled.png)](docs/demos/windows-native-deepseek-2026-12-10-enabled.png) |
+
+另外 4 个独立验证样例中，原方案匹配 **0/4**，新工作流匹配 **4/4**。Evolver 随后自动签名发布了新工作流。
+
+**01:11 · 回到聊天验证。** 再次调用同一工作流，任务完成（`DONE`）。带首尾空格的「Daily REVIEW」变成了 `daily review`，回复中的 `release_id` 与[本机验收报告](docs/demos/local-windows-deepseek-2026-12-10.json)中的发布 ID 一致。
+
+![Light Agent 聊天中 deepseek-flash 调用 normalize-label，输入带首尾空格的 Daily REVIEW，输出 daily review 和发布 ID](docs/demos/windows-native-deepseek-2026-12-10-chat.png)
+
+[观看 73 秒 Windows 桌面实录](docs/demos/windows-native-deepseek-2026-12-10.mp4)（剪去了部分等待时间）
 
 ### 远端 Linux 与 DeepSeek 原生聊天
 
 2026 年 12 月 10 日 21:48（北京时间），远端 Linux 实例使用 `deepseek-flash` 完成了 Light Agent 原生聊天验收。同一条任务在工作流发布前为 `FAILED`。每日调度自动完成学习和独立回放，4 条留出样本全部匹配，工作流签名生效后，重新发送的任务达到 `DONE`。[验收报告](docs/demos/remote-linux-deepseek-2026-12-10.json)
 
-### 桌面每日自进化
+### 复现每日自进化
 
-在隔离的原生 Light Agent 会话发送同一条文件读取请求。预先设置的 Windows 文件锁使发布前的请求失败。独立回放达标后，Evolver 随下一次真实日程签名启用重试。重新发送请求可以验证任务恢复，回复下方显示「本次任务自动重试后成功读取文件」。「进化记录」保留生效时间、回放样本数和过程归档。[桌面文件恢复脚本](examples/desktop/retry.py)
+用 `python -m examples.desktop.retry --help` 查看[桌面文件恢复脚本](examples/desktop/retry.py)的参数。演示使用独立 PostgreSQL 测试 schema 和隔离工作区。对照[进化前后的聊天截图](#桌面每日自进化)，在「进化记录」里核对生效时间、回放样本数和过程归档。
 
 | 复现场景 | 验证入口 |
 | --- | --- |
 | 日常聊天、每日运行与归档 | [每日使用演示](examples/evolution/daily_usage.py) |
 | 样本拟合、独立留出验证、签名启用工作流 | [工作流演示](examples/evolution/learned_workflow.py) |
 | 策略自动晋升、回滚与重启恢复 | [策略演示](examples/evolution/strategy.py) |
-
-用 `python -m examples.desktop.retry --help` 查看原生桌面的复现参数。演示使用独立 PostgreSQL 测试 schema 和隔离工作区。
 
 ### 远端实验与发布
 
