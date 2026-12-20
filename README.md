@@ -45,9 +45,24 @@ flowchart LR
 
 ### Windows 一键安装预览版
 
+从 [GitHub Releases](https://github.com/LeonQin-ai/agent-evolver/releases) 下载 Windows 桌面安装包。
+
 双击 `Light-Agent-Evolver-Windows-x64-Setup.exe`，打开 **Light Agent Evolver**，等待首次数据库初始化，再点左侧「进化记录」。预览包包含原生桌面、控制面和 PostgreSQL。首次聊天在「模型」里配置凭据。
 
 需要 Windows x64、Edge WebView2 Runtime 和 Visual C++ v14 x64 Runtime。预览包当前未做 Authenticode 签名，可核对同目录的 `.sha256`。源码构建产物在 `dist/windows`，安装目录与数据目录独立，卸载保留数据。[构建与安装说明](docs/operations.md#windows-本地预览版)
+
+### Linux 容器部署
+
+[GitHub Packages](https://github.com/LeonQin-ai/agent-evolver/pkgs/container/agent-evolver) 提供 Linux amd64 控制面镜像。使用已有的 PostgreSQL，先在宿主机设置 `DATABASE_URL`，再运行以下命令。
+
+```sh
+docker pull ghcr.io/leonqin-ai/agent-evolver:0.1.2-preview
+docker run -d --name agent-evolver --network host -e DATABASE_URL \
+  ghcr.io/leonqin-ai/agent-evolver:0.1.2-preview
+curl -fsS http://127.0.0.1:8085/health
+```
+
+控制面只监听回环地址。这里使用 Linux 主机网络，方便同机的 Light Agent 访问。镜像仅包含控制面和 CA 证书，桌面客户端、数据库和代码实验工具需独立部署。[镜像构建与验证](.github/workflows/container.yml)
 
 ### 启动
 
