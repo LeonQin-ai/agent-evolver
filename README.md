@@ -2,7 +2,7 @@
 
 Agent Evolver 是 Light Agent 的自进化控制面。它从真实任务轨迹发现重复故障和性能变化，用独立证据评估改进，再按配置签名启用能力或交付候选代码。Light Agent 的「进化记录」显示每日运行、验证结果和已生效的变化。
 
-[自进化截图](#桌面每日自进化) · [DeepSeek 实录](#windows-原生桌面实录) · [快速开始](#快速开始) · [设计文档](DESIGN.md) · [接入与运维](docs/operations.md) · [实验与发布](docs/research.md)
+[自进化截图](#桌面每日自进化) · [源码进化与自动编译](#源码进化与自动编译) · [DeepSeek 实录](#windows-原生桌面实录) · [快速开始](#快速开始) · [设计文档](DESIGN.md) · [接入与运维](docs/operations.md) · [实验与发布](docs/research.md)
 
 ## 桌面每日自进化
 
@@ -88,6 +88,35 @@ go run .
 ![Light Agent 聊天中 deepseek-flash 调用 normalize-label，输入带首尾空格的 Daily REVIEW，输出 daily review 和发布 ID](docs/demos/windows-native-deepseek-2026-12-10-chat.png)
 
 [观看 73 秒 Windows 桌面实录](docs/demos/windows-native-deepseek-2026-12-10.mp4)（剪去了部分等待时间）
+
+### 源码进化与自动编译
+
+下面三组终端截图分别来自本地代码实验、GitHub Actions 和 Windows 打包测试。它们各自验证一个环节，使用不同的代码版本。
+
+**候选代码改变了什么？** 从空队列取值时，原代码保留上一次的输出。实验要求清空输出指针。[对比脚本](evaluation/guest/ringbuf/compare_local.py)在临时目录加入预设的 `*out = NULL`，自动编译两个版本，运行同一组 C11 测试。空队列用例从 `FAIL` 变为 `PASS`，其余三项保持通过，总计 **3/4 → 4/4**。
+
+![Light Agent 环形队列原版和候选版编译、链接成功，空队列测试由失败变为通过](docs/demos/ringbuf-candidate-comparison.png)
+
+<details>
+<summary>复现本地编译对比</summary>
+
+在仓库根目录运行，使用可信的 [Light Agent 源码](https://github.com/LeonQin-ai/light-agent/tree/4e0ad28f9899496e76fd8c52efca7e0f5000c3ae) 和本机编译器。截图使用 Windows 上的 Zig 0.14.1。有系统 `cc` 时可以省略 `--zig` 及其路径。
+
+```powershell
+python evaluation/guest/ringbuf/compare_local.py --source ../light-agent --zig ../light-agent/backend/tools/zig/zig.exe
+```
+
+该实验只验证预设的接口变更，保留原始工作区。它不执行模型生成的补丁，也不授权发布。正式候选需经过[隔离评测和独立审批](docs/research.md)。
+
+</details>
+
+**三平台自动编译。** [GitHub Actions 运行记录 #50485703092](https://github.com/LeonQin-ai/agent-evolver/actions/runs/50485703092)对提交 `86ebf58` 执行了 Go 测试、控制面编译和 Light Agent 原生构建验证。下图通过 GitHub CLI 提取这三项结果，Windows、macOS 和 Linux 均通过。
+
+![GitHub Actions 的 Windows、macOS、Ubuntu 三个平台测试和构建步骤全部成功](docs/demos/github-verify-50485703092.png)
+
+**Windows 安装包校验。** 本地打包样例 `local-package-smoke` 只修改了注释。安装包版本号包含源码 ID 的前 16 位，源码归档和安装包的 SHA-256 均与各自记录一致。这个测试包未发布到 GitHub，也不包含上面的队列改动。[自动发版条件](docs/research.md#从每日源码实验自动发布-github-版本)
+
+![本地 Windows 安装包版本与源码 ID 对应，源码归档及安装包校验均为 MATCH](docs/demos/windows-installer-local-check.png)
 
 ### 远端 Linux 与 DeepSeek 原生聊天
 
