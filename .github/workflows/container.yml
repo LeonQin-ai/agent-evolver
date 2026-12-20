@@ -1,0 +1,90 @@
+name: Publish control plane
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published Agent Evolver release tag (for example v0.1.2-preview)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: ghcr-${{ inputs.tag || github.event.release.tag_name }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.event_name == 'release' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      TAG: ${{ inputs.tag || github.event.release.tag_name }}
+      CGO_ENABLED: '0'
+      GOTOOLCHAIN: local
+    steps:
+      - name: Resolve published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" |
+            jq -e --arg tag "$TAG" '.tag_name == $tag and .draft == false'
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}:${TAG#v}" >> "$GITHUB_ENV"
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Build Linux amd64 image from the tagged control plane
+        run: |
+          set -euo pipefail
+          context=$(mktemp -d)
+          go mod download
+          go mod verify
+          go build -mod=readonly -trimpath -o "$context/agent-evolver" .
+          cp /etc/ssl/certs/ca-certificates.crt "$context/"
+          docker build --tag "$IMAGE" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" \
+            --label "org.opencontainers.image.version=${TAG#v}" \
+            --label "org.opencontainers.image.description=Agent Evolver control plane for Linux amd64" \
+            -f - "$context" <<'EOF'
+          FROM scratch
+          COPY ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+          COPY agent-evolver /agent-evolver
+          USER 65532:65532
+          ENTRYPOINT ["/agent-evolver"]
+          EOF
+      - name: Check startup with temporary PostgreSQL
+        run: |
+          set -euo pipefail
+          trap 'docker rm -f evolver-test evolver-db >/dev/null 2>&1 || true' EXIT
+          password=$(openssl rand -hex 24)
+          docker run -d --name evolver-db -e POSTGRES_PASSWORD="$password" postgres:17
+          timeout 90 bash -c 'until docker exec evolver-db pg_isready -h 127.0.0.1 -U postgres; do sleep 2; done'
+          docker run -d --name evolver-test --network container:evolver-db \
+            -e DATABASE_URL="postgres://postgres:$password@127.0.0.1/postgres?sslmode=disable" "$IMAGE"
+          if ! docker run --rm --network container:evolver-db curlimages/curl:8.12.1 \
+            -fsS --retry 8 --retry-connrefused --retry-delay 2 http://127.0.0.1:8085/health; then
+            docker logs evolver-test
+            exit 1
+          fi
+      - name: Publish and verify registry pull
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
+          docker push "$IMAGE"
+          docker pull "$IMAGE"
+          docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE" >> "$GITHUB_STEP_SUMMARY"
