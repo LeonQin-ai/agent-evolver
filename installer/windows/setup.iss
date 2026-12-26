@@ -8,7 +8,7 @@
   #define InstallerOutputDir "..\..\dist\windows"
 #endif
 #ifndef AppVersion
-  #define AppVersion "0.1.3-preview"
+  #define AppVersion "0.1.4-preview"
 #endif
 
 [Setup]
@@ -59,9 +59,13 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopShortcut}"; Flags: unchecked
 Source: "{#PayloadDir}\light-agent-evolver.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PayloadDir}\*"; Excludes: "\light-agent-evolver.exe,\*.pdb"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
+Source: "{#PayloadDir}\light-agent-logo.ico"; DestDir: "{app}"; DestName: "light-agent-{#AppVersion}.ico"; Flags: ignoreversion
+
 [Icons]
-Name: "{group}\Light Agent Evolver"; Filename: "{app}\light-agent-evolver.exe"; WorkingDir: "{app}"; IconFilename: "{app}\light-agent-logo.ico"
-Name: "{autodesktop}\Light Agent Evolver"; Filename: "{app}\light-agent-evolver.exe"; WorkingDir: "{app}"; IconFilename: "{app}\light-agent-logo.ico"; Tasks: desktopicon
+Name: "{group}\验证并启用文件读取重试"; Filename: "{app}\light-agent-evolver.exe"; Parameters: "--verify-file-retry"; WorkingDir: "{app}"; IconFilename: "{app}\light-agent-{#AppVersion}.ico"
+Name: "{group}\Light Agent Evolver (isolated)"; Filename: "{app}\light-agent-evolver.exe"; Parameters: "--isolated"; WorkingDir: "{app}"; IconFilename: "{app}\light-agent-{#AppVersion}.ico"
+Name: "{group}\Light Agent Evolver"; Filename: "{app}\light-agent-evolver.exe"; WorkingDir: "{app}"; IconFilename: "{app}\light-agent-{#AppVersion}.ico"
+Name: "{autodesktop}\Light Agent Evolver"; Filename: "{app}\light-agent-evolver.exe"; WorkingDir: "{app}"; IconFilename: "{app}\light-agent-{#AppVersion}.ico"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\light-agent-evolver.exe"; WorkingDir: "{app}"; Description: "{cm:LaunchEvolver}"; Flags: nowait postinstall skipifsilent

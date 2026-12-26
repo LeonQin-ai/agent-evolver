@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	desktopAddress  = "127.0.0.1:18431"
+	bundledAddress  = "127.0.0.1:18431"
 	evolverAddress  = "127.0.0.1:18432"
 	databaseAddress = "127.0.0.1:18433"
 	noWindow        = 0x08000000
@@ -54,8 +54,16 @@ func launch() error {
 		return fmt.Errorf("无法锁定此安装的数据目录。请确认 Light Agent Evolver 是否已经打开。\n%s", data)
 	}
 	defer syscall.CloseHandle(lock)
+	target, err := resolveDesktop(app, os.Getenv("LIGHT_AGENT_EVOLVER_DATA_DIR") != "", os.Args[1:])
+	if err != nil {
+		return err
+	}
+	desktopAddress := target.address
 	for _, address := range []string{desktopAddress, evolverAddress} {
 		if err := freePort(address); err != nil {
+			if target.shared && address == desktopAddress {
+				return fmt.Errorf("请先退出独立版 Light Agent，再启动 Evolver。两个入口使用同一份数据。%w", err)
+			}
 			return err
 		}
 	}
@@ -92,12 +100,17 @@ func launch() error {
 		"DATABASE_URL=postgres://evolver:"+password+"@"+databaseAddress+"/postgres?sslmode=disable",
 		"EVOLVER_LISTEN="+evolverAddress, "LIGHT_AGENT_URL=http://"+desktopAddress,
 		"EVOLVER_SOURCE_STARTUP_GRACE=30s",
-		"LIGHT_AGENT_SOURCE=windows-desktop", "EVOLVER_DAILY_RECORD_DIR="+filepath.Join(data, "daily-records"))
+		"LIGHT_AGENT_SOURCE="+target.source, "EVOLVER_DAILY_RECORD_DIR="+filepath.Join(data, "daily-records"))
 	for _, name := range []string{"EVOLVER_AUTO_LOCAL_RETRY", "EVOLVER_RELEASE_SEED", "EVOLVER_RELEASE_TOKEN",
 		"EVOLVER_EVIDENCE_TOKEN", "EVOLVER_WORKFLOW_TRAINING_TOKEN", "EVOLVER_WORKFLOW_HOLDOUT_TOKEN", "LIGHT_AGENT_TOKEN"} {
 		if value, ok := os.LookupEnv(name); ok {
 			evolverEnv = append(evolverEnv, name+"="+value)
 		}
+	}
+	verifyRetry := len(os.Args) == 2 && os.Args[1] == "--verify-file-retry"
+	evolverEnv, retry, err := prepareRetry(data, verifyRetry, evolverEnv)
+	if err != nil {
+		return err
 	}
 	evolver := hiddenCommand(filepath.Join(app, "agent-evolver.exe"), evolverEnv, log)
 	if err := evolver.Start(); err != nil {
@@ -111,13 +124,33 @@ func launch() error {
 		return fmt.Errorf("Evolver 未能连接本地数据库。请查看日志。\n%s\n%w", logPath, err)
 	}
 
-	desktop := exec.Command(filepath.Join(app, "light-agent-desktop.exe"))
-	desktop.Dir = app
-	desktop.Env = append(clean, "LIGHT_AGENT_BUNDLE_DATA="+data,
+	desktop := exec.Command(filepath.Join(target.dir, "light-agent-desktop.exe"))
+	desktop.Dir = target.dir
+	desktop.Env = append(clean,
 		"LIGHT_AGENT_EVOLVER_STATUS_URL=http://"+evolverAddress,
 		"LIGHT_AGENT_EVOLVER_RETRY_URL=http://"+evolverAddress)
+	if !target.shared {
+		desktop.Env = append(desktop.Env, "LIGHT_AGENT_BUNDLE_DATA="+data)
+	}
+	fmt.Fprintf(log, "Light Agent source=%s address=%s\n", target.source, target.address)
 	if os.Getenv("EVOLVER_WORKFLOW_TRAINING_TOKEN") != "" && os.Getenv("EVOLVER_WORKFLOW_HOLDOUT_TOKEN") != "" {
 		desktop.Env = append(desktop.Env, "LIGHT_AGENT_EVOLVER_WORKFLOW_URL=http://"+evolverAddress)
+	}
+	if verifyRetry {
+		if err := desktop.Start(); err != nil {
+			return err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		defer cancel()
+		checkErr := waitHealthy("http://" + desktopAddress + "/")
+		if checkErr == nil {
+			checkErr = retry.verify(ctx, "http://"+evolverAddress, data)
+		}
+		if checkErr != nil {
+			message, _ := syscall.UTF16PtrFromString("未切换文件读取策略。" + checkErr.Error())
+			syscall.NewLazyDLL("user32.dll").NewProc("MessageBoxW").Call(0, uintptr(unsafe.Pointer(message)), 0, 0x30)
+		}
+		return desktop.Wait()
 	}
 	if err := desktop.Run(); err != nil {
 		return fmt.Errorf("Light Agent 桌面未能打开。请查看启动日志。\n%s\n%w", logPath, err)

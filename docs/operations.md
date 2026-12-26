@@ -6,7 +6,9 @@
 
 双击 `Light-Agent-Evolver-Windows-x64-Setup.exe`，完成安装后打开 **Light Agent Evolver**。安装包内含桌面、Evolver 控制面和 PostgreSQL 17.12。首次启动需等待数据库自动初始化。进入左下角「进化记录」可检查连接。首次聊天可在「模型」里配置自己的模型凭据。
 
-预览版安装在独立的 `%LOCALAPPDATA%\LightAgentEvolver` 目录，数据保存在 `%LOCALAPPDATA%\LightAgentEvolverData`。它可与原版 Light Agent 一起安装。后端、Evolver 和数据库使用 `127.0.0.1:18431`、`:18432`、`:18433`。桌面关闭后本地服务退出，下次启动会检查当天的计划。卸载保留数据目录。自动发布文件读取能力仍需要可信回放证据和[自动启用配置](#每日自动启用文件读取恢复)。
+Windows 0.1.4-preview 优先使用当前用户已安装的 Light Agent 3.8.x 桌面和后端，端口 18300。两个入口共享 Light Agent 的模型、技能、MCP、工作区和会话。请先退出独立版再从 Evolver 入口启动。发现旧版时先升级 Light Agent。Evolver 控制面和数据库继续使用本机 18432、18433 端口，保留本地进化数据。
+
+未安装独立版、指定 LIGHT_AGENT_EVOLVER_DATA_DIR 或从开始菜单选择 Light Agent Evolver (isolated) 时，使用内置后端和 18431 端口。旧版独立数据仍在 %LOCALAPPDATA%\LightAgentEvolverData 中，不自动迁移凭据和聊天记录。
 
 此预览安装程序未做 Authenticode 签名。需要 Windows x64、Microsoft Edge WebView2 Runtime 和 Microsoft Visual C++ v14 x64 Runtime。可核对同目录 `.sha256` 后再运行。如果系统禁用了 Windows 短文件名且 PostgreSQL 提示路径不兼容，可选择英文安装目录并将 `LIGHT_AGENT_EVOLVER_DATA_DIR` 指向当前用户拥有的英文绝对路径。
 
@@ -122,6 +124,10 @@ $env:LIGHT_AGENT_EVOLVER_STATUS_URL = 'http://127.0.0.1:8085'
 在有 WebView2 的 Windows 桌面上，可用 `python -m examples.desktop.daily` 启动隔离的 Light Agent 桌面和 Evolver，验证从初始版本到每日自动切换。使用测试 PostgreSQL、已构建的两个二进制以及 Zig 0.14.1，运行脚本的 `--help` 可查看参数。示例使用本地测试规划器和受控文件任务，独立保存运行数据。
 
 ### 每日自动启用文件读取恢复
+
+Windows 0.1.4-preview 提供开始菜单项「验证并启用文件读取重试」。退出已有窗口后选择它，可主动发起一次本机验证。启动器在临时文件上测量 36 次 Windows 字节锁冲突和同一文件句柄的重读，每次都必须先出现锁冲突并在解锁后恢复。验证通过才提交成对证据。控制面独立评估并签名，选中工具类候选且至少 4 个留出样本全部通过时才尝试首次启用。已有发布或回退记录不会被此入口覆盖。主动验证与每天自动发布分别记录。
+
+本机密钥由 Windows DPAPI 按用户保护，服务访问令牌每次启动单独生成，不传给桌面和模型工具。后续正常启动会读取本地签名配置，保留每日复核。已配置外部签名服务时，优先使用原配置。
 
 在 Evolver 启动环境同时设置 `EVOLVER_AUTO_LOCAL_RETRY=1`、`EVOLVER_RELEASE_SEED`、`EVOLVER_RELEASE_TOKEN` 和独立的 `EVOLVER_EVIDENCE_TOKEN`，并给 Light Agent 本地后端设置 `LIGHT_AGENT_EVOLVER_RETRY_URL=http://127.0.0.1:8085`。可信回放服务应测量同一临时读取故障在基线和最多一次重试下的成对结果，然后通过 `POST /v1/evidence/traces` 提交 `category:"tool"`、`operation:"file_read_retry"`、`succeeded:false` 和实测的 `retry_succeeded`。每日评估使用独立保留集，至少需要 4 个样本且全部恢复。
 
