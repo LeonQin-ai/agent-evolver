@@ -29,7 +29,7 @@ $root = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 $companion = (Resolve-Path -LiteralPath $LightAgent).Path
 $backend = Join-Path $companion 'backend'
 if (-not (Select-String -LiteralPath (Join-Path $backend 'tools/desktop.cc') -SimpleMatch 'LIGHT_AGENT_EVOLVER_BUNDLE' -Quiet)) {
-    throw 'Build Light Agent from the feat/agent-evolver-integration branch with bundle support.'
+    throw 'Build Light Agent from the main branch with bundle support.'
 }
 $out = (New-Item -ItemType Directory -Path $OutputDir -Force).FullName
 $stage = (New-Item -ItemType Directory -Path (Join-Path $StagingRoot ('light-agent-evolver-build-' + [guid]::NewGuid().ToString('N')))).FullName

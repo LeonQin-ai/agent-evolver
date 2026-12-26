@@ -37,7 +37,7 @@ flowchart LR
     PUB -->|版本路由| INST["Light Agent 运行实例"]
 ```
 
-- **Light Agent** 执行聊天和工具任务，汇报任务轨迹，展示能力生效和单次任务的恢复结果。[原生接入分支](https://github.com/LeonQin-ai/light-agent/tree/feat/agent-evolver-integration)
+- **Light Agent** 执行聊天和工具任务，汇报任务轨迹，展示能力生效和单次任务的恢复结果。[原生接入主干](https://github.com/LeonQin-ai/light-agent/tree/main)
 - **Agent Evolver** 通过 PostgreSQL 保存调度、预算、证据、版本与审计。每日运行可以拟合已启用的文本工作流、验证并发布文件读取恢复能力，以及发起受控代码实验。[运维说明](docs/operations.md)
 - **Super Agent Platform** 提供只读的租户任务采集桥。发布侧可接入预置版本与实际流量驱动，经影子验证、灰度和健康检查切换版本或回滚。[平台采集桥](https://github.com/LeonQin-ai/super-agent-bot-plantform/blob/feat/agent-evolver-telemetry/docs/evolver-bridge.md) · [发布部署](deployment/README.md)
 
@@ -115,7 +115,7 @@ go run .
 <details>
 <summary>复现本地编译对比</summary>
 
-在仓库根目录运行，使用可信的 [Light Agent 源码](https://github.com/LeonQin-ai/light-agent/tree/4e0ad28f9899496e76fd8c52efca7e0f5000c3ae) 和本机编译器。截图使用 Windows 上的 Zig 0.14.1。有系统 `cc` 时可以省略 `--zig` 及其路径。
+在仓库根目录运行，使用可信的 [Light Agent 源码](https://github.com/LeonQin-ai/light-agent/tree/main) 和本机编译器。截图使用 Windows 上的 Zig 0.14.1。有系统 `cc` 时可以省略 `--zig` 及其路径。
 
 ```powershell
 python evaluation/guest/ringbuf/compare_local.py --source ../light-agent --zig ../light-agent/backend/tools/zig/zig.exe

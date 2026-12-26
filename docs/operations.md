@@ -10,7 +10,7 @@
 
 此预览安装程序未做 Authenticode 签名。需要 Windows x64、Microsoft Edge WebView2 Runtime 和 Microsoft Visual C++ v14 x64 Runtime。可核对同目录 `.sha256` 后再运行。如果系统禁用了 Windows 短文件名且 PostgreSQL 提示路径不兼容，可选择英文安装目录并将 `LIGHT_AGENT_EVOLVER_DATA_DIR` 指向当前用户拥有的英文绝对路径。
 
-重新生成安装包时，准备相邻的 Light Agent 接入分支工作区，以及 Go、Python（含 Pillow）和 Inno Setup 6.3+。构建脚本会校验构建用 PostgreSQL 二进制和中文语言文件的 SHA‑256。产物写入 `dist/windows`。
+重新生成安装包时，准备相邻的 Light Agent 主干工作区，以及 Go、Python（含 Pillow）和 Inno Setup 6.3+。构建脚本会校验构建用 PostgreSQL 二进制和中文语言文件的 SHA‑256。产物写入 `dist/windows`。
 
 ```powershell
 .\installer\windows\build.ps1
@@ -51,7 +51,7 @@ DAG 采集运行创建前收到的最近 2,000 条轨迹，诊断重复失败，
 
 ## 接入 Light Agent
 
-原生接入代码位于 Light Agent 的 `feat/agent-evolver-integration` 分支。 [Light Agent 接入分支](https://github.com/LeonQin-ai/light-agent/tree/feat/agent-evolver-integration)
+原生接入代码位于 Light Agent 的 `main` 分支。 [Light Agent 主干](https://github.com/LeonQin-ai/light-agent/tree/main)
 
 将 `LIGHT_AGENT_URL` 设置为服务基地址，`LIGHT_AGENT_SOURCE` 设置为该实例的稳定标识。如果服务启用了认证，通过 `LIGHT_AGENT_TOKEN` 提供 Bearer token。适配器每 30 秒读取一次分页日志，每个来源的游标与证据在同一事务提交。日志被截断或轮换时会明确报告游标失效。尚未支持分页的旧版 Light Agent 继续使用最近 100 条的历史接口。启用原生文件读取重试后，终止任务轨迹还会携带重试结果。回放数据可另外通过 `POST /v1/traces` 导入。
 
@@ -85,7 +85,7 @@ python -m examples.evolution.daily_usage --evolver ./agent-evolver.exe --light-a
 
 ### 写入 Memory OS
 
-在 Light Agent 进程设置 `COA_EVOLVER_LESSON_TOKEN`，并在 Evolver 设置同一密钥作为 `LIGHT_AGENT_LESSON_TOKEN`。该凭据独立于普通 Light Agent API 凭据。可用 `LIGHT_AGENT_LESSON_URL` 单独指定记忆服务地址，默认使用 `LIGHT_AGENT_URL`。Evolver 从已验证的经验记录发送结构化回放证据，Light Agent 按来源和运行 ID 将其持久化为语义记忆。确认和重试状态可通过操作员接口 `GET /v1/lessons/delivery` 查看。若为同一接收端重新初始化数据库并重新使用运行 ID，应同时更新接收端的来源命名空间。 [Light Agent 记忆接入说明](https://github.com/LeonQin-ai/light-agent/blob/feat/agent-evolver-integration/backend/docs/evolver-memory.md)
+在 Light Agent 进程设置 `COA_EVOLVER_LESSON_TOKEN`，并在 Evolver 设置同一密钥作为 `LIGHT_AGENT_LESSON_TOKEN`。该凭据独立于普通 Light Agent API 凭据。可用 `LIGHT_AGENT_LESSON_URL` 单独指定记忆服务地址，默认使用 `LIGHT_AGENT_URL`。Evolver 从已验证的经验记录发送结构化回放证据，Light Agent 按来源和运行 ID 将其持久化为语义记忆。确认和重试状态可通过操作员接口 `GET /v1/lessons/delivery` 查看。若为同一接收端重新初始化数据库并重新使用运行 ID，应同时更新接收端的来源命名空间。 [Light Agent 记忆接入说明](https://github.com/LeonQin-ai/light-agent/blob/main/backend/docs/evolver-memory.md)
 
 只有在运行快照中经独立凭据认证的留出样本能支持验证经验或新签发的手动能力。升级前缺少认证证明的经验保留审计记录并停止投递。新版接收端会撤销已投递的旧经验，也支持通过操作员接口 `POST /v1/lessons/{id}/revoke` 撤销指定经验，原因可用 `invalid_evidence`、`superseded` 或 `operator_review`。`GET /v1/lessons/revocations` 查看撤销回执和重试。
 
