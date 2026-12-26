@@ -8,7 +8,7 @@
   #define InstallerOutputDir "..\..\dist\windows"
 #endif
 #ifndef AppVersion
-  #define AppVersion "0.1.0-preview"
+  #define AppVersion "0.1.3-preview"
 #endif
 
 [Setup]
