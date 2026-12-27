@@ -44,7 +44,12 @@ func protectKey(in []byte, encrypt bool) ([]byte, error) {
 	return bytes.Clone(unsafe.Slice(dest.Data, dest.Size)), nil
 }
 
-type localRetry struct{ operator, evidence string }
+var errRetryHistory = errors.New("已有发布或回退记录，保留原有操作员决策")
+
+type localRetry struct {
+	operator, evidence string
+	pending            []byte
+}
 
 func prepareRetry(data string, enable bool, env []string) ([]string, *localRetry, error) {
 	path := filepath.Join(data, "retry-signing-key.dpapi")
@@ -85,7 +90,7 @@ func prepareRetry(data string, enable bool, env []string) ([]string, *localRetry
 	if err != nil || len(seed) != 32 {
 		return nil, nil, errors.New("无法读取当前 Windows 用户的重试签名密钥")
 	}
-	r := &localRetry{rand.Text() + rand.Text(), rand.Text() + rand.Text()}
+	r := &localRetry{operator: rand.Text() + rand.Text(), evidence: rand.Text() + rand.Text()}
 	return append(env, "EVOLVER_AUTO_LOCAL_RETRY=1", "EVOLVER_RELEASE_SEED="+base64.StdEncoding.EncodeToString(seed), "EVOLVER_RELEASE_TOKEN="+r.operator, "EVOLVER_EVIDENCE_TOKEN="+r.evidence), r, nil
 }
 
@@ -175,7 +180,10 @@ func (r *localRetry) verify(ctx context.Context, origin, dir string) error {
 		return err
 	}
 	if len(events) != 0 {
-		return errors.New("已有发布或回退记录，保留原有操作员决策")
+		return errRetryHistory
+	}
+	if err := r.persist(dir); err != nil {
+		return err
 	}
 	var ids []string
 	for i := 0; i < 36; i++ {

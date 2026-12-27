@@ -112,6 +112,12 @@ func launch() error {
 	if err != nil {
 		return err
 	}
+	if retry == nil && !verifyRetry {
+		evolverEnv, retry, err = armRetryButton(evolverEnv)
+		if err != nil {
+			return err
+		}
+	}
 	evolver := hiddenCommand(filepath.Join(app, "agent-evolver.exe"), evolverEnv, log)
 	if err := evolver.Start(); err != nil {
 		return fmt.Errorf("无法启动 Evolver。\n%w", err)
@@ -151,6 +157,9 @@ func launch() error {
 			syscall.NewLazyDLL("user32.dll").NewProc("MessageBoxW").Call(0, uintptr(unsafe.Pointer(message)), 0, 0x30)
 		}
 		return desktop.Wait()
+	}
+	if retry != nil {
+		return runWithRetryButton(desktop, retry, data)
 	}
 	if err := desktop.Run(); err != nil {
 		return fmt.Errorf("Light Agent 桌面未能打开。请查看启动日志。\n%s\n%w", logPath, err)

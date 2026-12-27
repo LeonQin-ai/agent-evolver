@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -44,7 +45,7 @@ func TestReleaseRoundTrip(t *testing.T) {
 	addr := l.Addr().String()
 	l.Close()
 	dir := t.TempDir()
-	env, r, err := prepareRetry(dir, true, managedEnv(os.Environ(), "EVOLVER_", "LIGHT_AGENT_", "DATABASE_URL", "EVOLUTION_"))
+	env, r, err := armRetryButton(managedEnv(os.Environ(), "EVOLVER_", "LIGHT_AGENT_", "DATABASE_URL", "EVOLUTION_"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,5 +68,32 @@ func TestReleaseRoundTrip(t *testing.T) {
 	if err := r.verify(ctx, origin, dir); err == nil {
 		t.Fatal("unexpected second activation")
 	}
+	next, restored, e := prepareRetry(dir, false, nil)
+	if e != nil || restored == nil || !strings.Contains(strings.Join(env, "\n"), next[1]) {
+		t.Fatal("signing key did not persist after verification", e)
+	}
 	fmt.Println("verified measured pairs, activation and repeat protection")
+}
+
+func TestRetryButtonOptIn(t *testing.T) {
+	dir := t.TempDir()
+	env, r, err := armRetryButton(nil)
+	if err != nil || r == nil || env[0] != "EVOLVER_AUTO_LOCAL_RETRY=0" {
+		t.Fatal("expected inactive button")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "retry-signing-key.dpapi")); !os.IsNotExist(err) {
+		t.Fatal("unexpected key")
+	}
+	if err := r.persist(dir); err != nil {
+		t.Fatal(err)
+	}
+	next, _, err := prepareRetry(dir, false, nil)
+	if err != nil || next[1] != env[1] || next[0] != "EVOLVER_AUTO_LOCAL_RETRY=1" {
+		t.Fatal("restart did not retain key")
+	}
+	t.Setenv("EVOLVER_AUTO_LOCAL_RETRY", "0")
+	_, r, err = armRetryButton(nil)
+	if err != nil || r != nil {
+		t.Fatal("overrode external opt out")
+	}
 }
